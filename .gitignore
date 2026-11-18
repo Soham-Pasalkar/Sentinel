@@ -22,9 +22,10 @@ coverage.json
 htmlcov/
 
 # Secrets and local configuration
-.env
 
 # Audit databases (never commit)
 *.db
 *.db-wal
 *.db-shm
+config.bat
+node_modules
