@@ -16,12 +16,19 @@ refusal: ``decision=None``, ``INVALID_REQUEST``; never a policy denial):
    strings, UTC ``received_at``, reserved identity keys inside ``arguments``
    refused rather than stripped, D-04) are the ``SecurityRequest`` model's,
    applied when the request is built in step 5.
-2. Tool: the name must be registered in the ``ToolRegistry`` (FR-003).
+2. Tool: the name must satisfy the registered-name rule
+   (``[A-Za-z0-9_-]{1,64}``, checked before the lookup so at most 64
+   characters are hashed) and be registered in the ``ToolRegistry`` (FR-003).
+   G-2 preflight (D-32): ``bounds.check_arguments`` then bounds the work on
+   ``arguments`` before anything below runs; the registered spec's
+   ``path_args`` are the only path exemptions (F1). A refusal is a
+   ``RequestBoundsError`` carrying a fixed bound name.
 3. Arguments: validated once against the tool's ``arg_schema`` with
    ``strict=True`` (no coercion; extra keys refused by the schema, D-08).
 4. Paths: every ``path_args`` field must be present, and its value is replaced
-   by ``paths.canonicalise(value)`` (C2.3, C2.4). Containment is not checked
-   here: that is policy (C-08).
+   by ``paths.canonicalise(value)`` (C2.3, C2.4), which also refuses a path
+   or canonical result longer than 4,096 characters (G-2). Containment is
+   not checked here: that is policy (C-08).
 5. Action and request: an ``AuthorizedAction`` over the validated arguments
    with the canonical paths, encoded canonically and detached from the
    caller's data; then the ``SecurityRequest`` holding a copy of them.
@@ -46,7 +53,8 @@ from typing import Any
 from pydantic import ValidationError
 
 from sentinel.action import AuthorizedAction
-from sentinel.audit_shape import identity_problem
+from sentinel.audit_shape import MAX_FIELDS, identity_problem, valid_tool_name
+from sentinel.bounds import check_arguments
 from sentinel.exceptions import InvalidRequestError
 from sentinel.models import SecurityRequest, ToolSpec
 from sentinel.paths import canonicalise
@@ -69,6 +77,24 @@ class ValidatedRequest:
     request: SecurityRequest
     action: AuthorizedAction
     spec: ToolSpec
+
+
+def _registered_path_names(spec: ToolSpec) -> frozenset[str]:
+    """The registered tool's top-level path-argument names (G-2, F1).
+
+    Registration already guarantees a tuple of at most ``MAX_FIELDS``
+    non-empty ``str`` field names (C-05). Inconsistent metadata is a Sentinel
+    defect, never a reason to exempt anything: it raises ``RuntimeError``,
+    which the pipeline reports as ``INTERNAL_ERROR``.
+    """
+    names = spec.path_args
+    if (
+        type(names) is not tuple
+        or len(names) > MAX_FIELDS
+        or any(type(n) is not str or not n for n in names)
+    ):
+        raise RuntimeError("registered path metadata is inconsistent")
+    return frozenset(names)
 
 
 def _request(fields: dict[str, Any]) -> SecurityRequest:
@@ -125,10 +151,18 @@ def validate_request(
         # SecretStr), which would also decode bytes; the gateway does not.
         raise InvalidRequestError("auth_token must be a string")
 
-    tool = registry.lookup(fields["tool"])
+    name = fields["tool"]
+    if not valid_tool_name(name):
+        # G-2 (F1): the registered-name rule first, so the lookup hashes at
+        # most 64 characters. No registered name can fail it.
+        raise InvalidRequestError("tool is not registered")
+    tool = registry.lookup(name)
     if tool is None:
         raise InvalidRequestError("tool is not registered")
     spec = tool.spec
+    # G-2 preflight (D-32): before validation, canonicalisation and encoding.
+    # The path exemptions come only from the registered spec (F1).
+    check_arguments(arguments, _registered_path_names(spec))
     try:
         spec.arg_schema.model_validate(arguments, strict=True)
     except ValidationError:

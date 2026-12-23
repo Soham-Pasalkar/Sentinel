@@ -1,0 +1,266 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -110,13 +110,14 @@
+     OUTPUT_BLOCKED,
+     OUTPUT_FILTER_FAILED,
+     TOOL_FAILED,
++    TOOL_TIMEOUT,
+     Decision,
+     Execution,
+     PipelineResult,
+     ToolSpec,
+ )
+ from sentinel.output import OutputMediator
+-from sentinel.policy import PolicyEngine, SecurityPolicy
++from sentinel.policy import PolicyEngine, ResourceInput, SecurityPolicy
+ from sentinel.proxy import (
+     ExecutionProxy,
+     ProxyOutcome,
+@@ -128,6 +129,7 @@
+     _task_owner,
+ )
+ from sentinel.registry import ToolRegistry
++from sentinel.resources import Limits, Refusal, Reservation, ResourceGovernor
+ from sentinel.store import AuditStore
+ 
+ __all__ = ["Pipeline", "build_pipeline"]
+@@ -178,6 +180,11 @@
+     spec: ToolSpec | None = None
+     #: M-5: the ticket an explicit redemption names, if any.
+     redeem: str | None = None
++    #: M-6: the call's resource reservation; ``attached`` once the proxy run
++    #: owns its release. ``resource_detail``: why a reservation failed.
++    reservation: Reservation | None = None
++    attached: bool = False
++    resource_detail: dict[str, Any] | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -364,6 +371,7 @@
+         sessions: SessionStore | None = None,
+         flow_mode: str = "off",
+         approvals: ApprovalStore | None = None,
++        resources: ResourceGovernor | None = None,
+     ) -> None:
+         """Create a pipeline from long-lived components (one per process).
+ 
+@@ -410,6 +418,11 @@
+         # Not ``or``: an empty store is falsy (``__len__``).
+         self._approvals = approvals if approvals is not None else ApprovalStore()
+         self._approval_handler: Callable[[ApprovalRequest], Any] | None = None
++        if resources is not None and type(resources) is not ResourceGovernor:
++            raise ConfigurationError("resources must be a ResourceGovernor")
++        self._resources = (
++            resources if resources is not None else ResourceGovernor(Limits())
++        )
+         self._definitions: dict[str, tuple[ToolSpec, str]] = {}
+ 
+     @property
+@@ -438,10 +451,52 @@
+         for ticket in self._approvals.for_session((agent_id, session_id)):
+             if self._approvals.end(ticket, "revoked"):
+                 self._ticket_event(ticket, "APPROVAL_INVALIDATED", "session_ended")
++        self._resources.end_session((agent_id, session_id))
+         if self._sessions is None:
+             return False
+         return self._sessions.end((agent_id, session_id))
+ 
++    @property
++    def resources(self) -> ResourceGovernor:
++        """The resource governor (budgets, rates, concurrency)."""
++        return self._resources
++
++    def _effect_of(self, validated: ValidatedRequest) -> str:
++        """The call's resolved effect as M-4 resolves it (undeclared: ``unknown``)."""
++        tool = self._registry.lookup(validated.spec.name)
++        if tool is None:
++            return "unknown"
++        declared: Any = tool.spec.effect
++        if declared == "per_call":
++            declared = tool.effect_fn if tool.effect_fn is not None else "external"
++        return resolve_effect(declared, lambda: validated.action.arguments)
++
++    def _reserve(
++        self, flow: _Flow, validated: ValidatedRequest, flow_input: FlowInput | None
++    ) -> Refusal | None:
++        """Atomically reserve this call's resources (M-6); a refusal if not."""
++        effect = (
++            flow_input.effect if flow_input is not None else self._effect_of(validated)
++        )
++        spec = validated.spec
++        reserved = self._resources.reserve(
++            (validated.request.agent_id, validated.request.session_id),
++            external=effect in ("external", "unknown"),
++            group=spec.limit_group if spec.call_limit is not None else None,
++            group_limit=spec.call_limit,
++        )
++        if isinstance(reserved, Refusal):
++            flow.resource_detail = reserved.detail()
++            return reserved
++        flow.reservation = reserved
++        return None
++
++    def _release_unattached(self, flow: _Flow) -> None:
++        """Refund a reservation whose call certainly never started."""
++        if flow.reservation is not None and not flow.attached:
++            flow.reservation.release(may_have_run=False)
++            flow.reservation = None
++
+     # ------------------------------------------------------- approvals (M-5)
+ 
+     @property
+@@ -718,13 +773,29 @@
+         tid = ticket.request.ticket_id
+         if ticket.state != "approved":
+             return decision, {"ticket": tid, "state": ticket.state}
++        # Resources first (M-6): a refusal keeps the approval for a later try.
++        refusal = self._reserve(flow, validated, flow_input)
++        if refusal is not None:
++            denied = self._policy.evaluate(
++                validated.request,
++                context,
++                findings,
++                validated.spec,
++                action=validated.action,
++                flow=flow_input,
++                approval=ApprovalInput(reason=reason),
++                resources=ResourceInput(reason=refusal.reason),
++            )
++            return denied, {"ticket": tid, "state": "approved"}
+         if not self._approvals.consume(ticket, binding):
++            self._release_unattached(flow)
+             state = self._approvals.state(tid) or "unknown"
+             return decision, {"ticket": tid, "state": state}
+         if not self._ticket_event(
+             ticket, "APPROVAL_CONSUMED", reason, {"request_id": flow.request_id}
+         ):
+             # Consumed but unrecorded: it is spent and nothing runs.
++            self._release_unattached(flow)
+             return decision, {"ticket": tid, "state": "consumed_unaudited"}
+         approved = self._policy.evaluate(
+             validated.request,
+@@ -1091,6 +1162,7 @@
+         output: Any = None,
+         released: bool = False,
+     ) -> PipelineResult:
++        self._release_unattached(flow)
+         complete = flow.audit_ok and self._audit.store.durable
+         released = released and complete
+         return PipelineResult(
+@@ -1204,6 +1276,20 @@
+                     flow, validated, context, findings, flow_input, decision
+                 )
+                 stage = "policy"
++            if decision.decision is Decision.ALLOW and flow.reservation is None:
++                stage = "resources"
++                refusal = self._reserve(flow, validated, flow_input)
++                if refusal is not None:
++                    decision = self._policy.evaluate(
++                        request,
++                        context,
++                        findings,
++                        validated.spec,
++                        action=validated.action,
++                        flow=flow_input,
++                        resources=ResourceInput(reason=refusal.reason),
++                    )
++                stage = "policy"
+             flow.decision = decision.decision
+             flow.policy_reason = decision.reason
+             flow.digest = decision.action.digest
+@@ -1221,6 +1307,8 @@
+                 decision_detail["flow"] = flow_input.detail()
+             if approval_detail is not None:
+                 decision_detail["approval"] = approval_detail
++            if flow.resource_detail is not None:
++                decision_detail["resources"] = flow.resource_detail
+             if not self._write(
+                 flow,
+                 DECISION,
+@@ -1256,6 +1344,13 @@
+             )
+             run = self._proxy.claim(request, decision, context, mode=mode)
+             flow.run = run
++            if run.state != "refused" and flow.reservation is not None:
++                # From here the run releases it, exactly when the run ends.
++                reservation = flow.reservation
++                run.on_end = lambda may_have_run: reservation.release(
++                    may_have_run=may_have_run
++                )
++                flow.attached = True
+             if run.state == "refused":
+                 flow.decision = None
+                 code = None if run.outcome is None else run.outcome.error_code
+@@ -1269,6 +1364,7 @@
+         except Exception as exc:
+             return self._internal_error(flow, exc, stage)
+         except BaseException as exc:
++            self._release_unattached(flow)
+             if flow.run is not None and flow.run.state == "claimed":
+                 flow.run.abandon()
+                 if flow.started:
+@@ -1372,6 +1468,32 @@
+             flow.decision = None
+             return self._terminal_refusal(flow, outcome.error_code)
+ 
++        if outcome.error_code == TOOL_TIMEOUT:
++            # Over its time limit (M-6): nothing is released; a sync tool ran
++            # to completion late, an async one was cancelled (may have acted).
++            if not (
++                self._write(flow, ERROR, reason=TOOL_TIMEOUT, detail=outcome.detail)
++                and (
++                    execution is not Execution.SUCCEEDED
++                    or self._write(flow, OUTPUT_WITHHELD)
++                )
++                and self._write(
++                    flow,
++                    REQUEST_COMPLETED,
++                    **self._allow_fields(flow),
++                    reason=TOOL_TIMEOUT,
++                    execution=execution,
++                )
++            ):
++                return self._audit_failed(flow, execution)
++            return self._result(
++                flow,
++                decision=Decision.ALLOW,
++                reason=TOOL_TIMEOUT,
++                execution=execution,
++                error_code=TOOL_TIMEOUT,
++            )
++
+         if execution is Execution.FAILED:
+             if not (
+                 self._write(
+@@ -1708,6 +1830,7 @@
+             audit=AuditLogger(store, clock=clock),
+             proxy=ExecutionProxy(
+                 registry,
++                default_timeout=config.default_tool_timeout_seconds,
+                 output_filter=output_filter,
+                 guard=ToolCallGuard(
+                     ttl_seconds=config.guard_ttl_seconds,
+@@ -1723,6 +1846,23 @@
+                 per_session=config.max_pending_approvals_per_session,
+                 per_agent=config.max_pending_approvals_per_agent,
+             ),
++            resources=ResourceGovernor(
++                Limits(
++                    session_calls=config.max_calls_per_session,
++                    session_external_calls=config.max_external_calls_per_session,
++                    agent_calls=config.max_calls_per_agent_window,
++                    agent_window_seconds=config.agent_window_seconds,
++                    session_concurrent=config.max_concurrent_per_session,
++                    agent_concurrent=config.max_concurrent_per_agent,
++                    session_rate=config.session_rate_per_second,
++                    session_burst=config.session_burst,
++                    agent_rate=config.agent_rate_per_second,
++                    agent_burst=config.agent_burst,
++                    max_sessions=config.max_sessions,
++                    per_agent=config.max_sessions_per_agent,
++                    ttl_seconds=config.session_ttl_seconds,
++                )
++            ),
+             sessions=(
+                 None
+                 if config.information_flow == "off"

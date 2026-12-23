@@ -75,23 +75,51 @@ FINDING = "FINDING"
 DECISION = "DECISION"
 EXECUTION_STARTED = "EXECUTION_STARTED"
 OUTPUT_FILTERED = "OUTPUT_FILTERED"
+#: M-5 approval lifecycle events. They are recorded under the ticket id (not a
+#: request id) and are not part of any request's C4.3 sequence, so request
+#: reconstruction skips them (``reconstruct``).
+APPROVAL_REQUESTED = "APPROVAL_REQUESTED"
+APPROVAL_DECIDED = "APPROVAL_DECIDED"
+APPROVAL_REFUSED = "APPROVAL_REFUSED"
+APPROVAL_INVALIDATED = "APPROVAL_INVALIDATED"
+APPROVAL_CONSUMED = "APPROVAL_CONSUMED"
+#: M-7 delegation lifecycle events, keyed by capability id (like approvals).
+DELEGATION_CREATED = "DELEGATION_CREATED"
+DELEGATION_REJECTED = "DELEGATION_REJECTED"
+DELEGATION_REVOKED = "DELEGATION_REVOKED"
+DELEGATION_EVENT_TYPES = frozenset(
+    {DELEGATION_CREATED, DELEGATION_REJECTED, DELEGATION_REVOKED}
+)
+APPROVAL_EVENT_TYPES = frozenset(
+    {
+        APPROVAL_REQUESTED,
+        APPROVAL_DECIDED,
+        APPROVAL_REFUSED,
+        APPROVAL_INVALIDATED,
+        APPROVAL_CONSUMED,
+    }
+)
 OUTPUT_WITHHELD = "OUTPUT_WITHHELD"
 REQUEST_COMPLETED = "REQUEST_COMPLETED"
 ERROR = "ERROR"
 
 #: The C4.3 / FR-012 enumeration.
-EVENT_TYPES = frozenset(
-    {
-        REQUEST_RECEIVED,
-        IDENTITY_RESOLVED,
-        FINDING,
-        DECISION,
-        EXECUTION_STARTED,
-        OUTPUT_FILTERED,
-        OUTPUT_WITHHELD,
-        REQUEST_COMPLETED,
-        ERROR,
-    }
+EVENT_TYPES = (
+    frozenset(
+        {
+            REQUEST_RECEIVED,
+            IDENTITY_RESOLVED,
+            FINDING,
+            DECISION,
+            EXECUTION_STARTED,
+            OUTPUT_FILTERED,
+            OUTPUT_WITHHELD,
+            REQUEST_COMPLETED,
+            ERROR,
+        }
+    )
+    | APPROVAL_EVENT_TYPES
+    | DELEGATION_EVENT_TYPES
 )
 
 # ------------------------------------------------- masking (I-18, I-19)
@@ -533,6 +561,8 @@ def reconstruct(rows: Iterable[AuditRow]) -> dict[str, RequestState]:
     for row in rows:
         if type(row) is not AuditRow or type(row.seq) is not int:
             raise AuditIntegrityError("reconstruction needs committed audit rows")
+        if row.event_type in APPROVAL_EVENT_TYPES | DELEGATION_EVENT_TYPES:
+            continue  # approval lifecycle, keyed by ticket (M-5)
         grouped.setdefault(row.request_id, []).append(row)
     states = []
     for request_id, items in grouped.items():

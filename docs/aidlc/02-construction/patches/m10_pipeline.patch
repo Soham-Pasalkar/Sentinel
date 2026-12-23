@@ -1,0 +1,76 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -60,6 +60,7 @@
+ from datetime import UTC, datetime
+ from typing import Any
+ 
++from sentinel import chain as _chain
+ from sentinel.approval import (
+     ApprovalError,
+     ApprovalInput,
+@@ -119,6 +120,7 @@
+     TOOL_DEFINITION_CHANGED,
+     TOOL_FAILED,
+     TOOL_TIMEOUT,
++    UNPROTECTED_TOOL,
+     CapabilityEnvelope,
+     Decision,
+     Execution,
+@@ -823,6 +825,34 @@
+     def approvals(self) -> ApprovalStore:
+         """The approval store (tickets and approvers)."""
+         return self._approvals
++
++    def refuse_unprotected(
++        self,
++        *,
++        tool: object,
++        agent_id: str | None = None,
++        session_id: str | None = None,
++    ) -> PipelineResult:
++        """Audit a framework guard's refusal before evaluation (contract A).
++
++        A guard refused a call to a tool that is not a Sentinel tool: nothing
++        is evaluated (no identity, detector or policy) and nothing runs. The
++        events are the C4.4 refusal sequence: REQUEST_RECEIVED, then
++        REQUEST_COMPLETED with ``decision`` NULL, ``UNPROTECTED_TOOL`` and
++        ``not_started``. Columns follow G-3: the tool is a registered name or
++        ``[unregistered]``, the agent and session only as trusted code bound
++        them. An audit failure still refuses (``AUDIT_UNAVAILABLE``).
++        """
++        flow = _Flow(request_id=self._new_request_id(), received_at=self._clock())
++        flow.columns = self._raw_columns(
++            {"agent_id": agent_id, "session_id": session_id, "tool": tool}
++        )
++        if not self._write(
++            flow, REQUEST_RECEIVED, detail={"refused_before_evaluation": "guard"}
++        ):
++            return self._audit_failed(flow)
++        flow.received = True
++        return self._terminal_refusal(flow, UNPROTECTED_TOOL)
+ 
+     def set_shadow_policy(self, policy: SecurityPolicy | None) -> None:
+         """Evaluate ``policy`` alongside the enforced one (M-9 shadow mode).
+@@ -2354,7 +2384,21 @@
+         raise ConfigurationError("config must be a SentinelConfig")
+     if detector is None:
+         detector = HeuristicDetector(schema_keys=_registered_schema_keys(registry))
+-    store = AuditStore(config.audit_db_path)
++    checkpointer = None
++    if config.audit_checkpoint_path is not None and config.audit_checkpoint_key:
++        try:
++            checkpointer = _chain.Checkpointer(
++                _chain.CheckpointFile(config.audit_checkpoint_path),
++                key_id=config.audit_checkpoint_key_id,
++                key=config.audit_checkpoint_key.get_secret_value().encode("utf-8"),
++                every=config.audit_checkpoint_every,
++            )
++        except ValueError:
++            raise ConfigurationError("invalid audit checkpoint settings") from None
++    # M-10: the optional hash chain lives in the store (same transaction).
++    store = AuditStore(
++        config.audit_db_path, chain=config.audit_chain, checkpointer=checkpointer
++    )
+     try:
+         return Pipeline(
+             registry=registry,

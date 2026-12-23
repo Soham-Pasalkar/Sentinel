@@ -708,11 +708,16 @@ def test_every_reason_is_an_approved_policy_reason():
 
 
 def test_unreachable_rows_are_not_produced():
-    # Row 3's CAPABILITY_EXCEEDED and row 5's RATE_LIMIT_EXCEEDED have no
-    # source in v1 (I-11; rate-limited grants are refused, I-3).
+    # Row 3's CAPABILITY_EXCEEDED is produced since M-7, only for a delegated
+    # call whose effect the capability does not permit (``DelegationInput``);
+    # row 5 since M-6, only from a failed resource reservation
+    # (``ResourceInput``). Neither comes from the v1 rows alone, and
+    # rate-limited grants are still refused (I-3).
     source = open(policy_module.__file__).read()  # noqa: SIM115
-    assert "CAPABILITY_EXCEEDED" not in source.split('"""', 2)[2]
-    assert "RATE_LIMIT_EXCEEDED" not in source.split('"""', 2)[2]
+    decide = source.split("def _decide", 1)[1]
+    assert "RATE_LIMIT_EXCEEDED" not in decide
+    assert decide.count("CAPABILITY_EXCEEDED") == 1
+    assert "if delegation is not None and not delegation.effect_permitted:" in decide
     assert {CAPABILITY_EXCEEDED, RATE_LIMIT_EXCEEDED}  # constants still exist
 
 
@@ -729,7 +734,11 @@ def test_unreachable_rows_are_not_produced():
         {"version": "v", "deny_at_severity": "HIGH"},
         {"version": "v", "require_approval_for_destructive": 1},
         {"version": "v", "require_credentials": True},  # identity's (I-6)
-        {"version": "v", "rules": []},
+        # M-9 (contract K) adds ``rules``; grants stay identity's (I-7).
+        {"version": "v", "grants": []},
+        {"version": "v", "rules": "deny all"},
+        {"version": "v", "rules": [{"id": "r", "effect": "allow", "tools": "*"}]},
+        {"version": "v", "rules": [{"id": "r", "effect": "deny"}]},
     ],
 )
 def test_invalid_policy_is_a_configuration_error(fields):

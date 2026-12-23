@@ -23,6 +23,10 @@ classifiers = [
 ]
 dependencies = ["pydantic>=2.14,<3"]
 
+[project.scripts]
+# M-10: read-only audit verification and reconstruction.
+sentinel-audit = "sentinel.cli:main"
+
 [project.optional-dependencies]
 # Exact verified versions are pinned in constraints-dev.txt.
 # coverage: branch-coverage measurement only (D-22, approved 2026-11-18).
@@ -30,6 +34,14 @@ dev = [
     "coverage>=7.17,<8",
     "pytest>=9.2,<10",
     "ruff>=0.17,<0.18",
+]
+# Framework adapter (C-16, NFR-019): exact pins of the approved, tested
+# baseline. The core library never imports a framework.
+langgraph = [
+    "langgraph==1.2.18",
+    "langgraph-prebuilt==1.1.1",
+    "langchain-core==1.7.1",
+    "langchain==1.4.7",
 ]
 
 [tool.hatch.version]
@@ -45,6 +57,9 @@ include = ["src/sentinel", "tests", "README.md", "pyproject.toml"]
 minversion = "9.2"
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+markers = [
+    "integration_framework: needs a framework extra (e.g. sentinel-ai[langgraph]); skipped when it is not installed",
+]
 xfail_strict = true
 
 [tool.coverage.run]
@@ -83,3 +98,5 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "D"]
+# The M-2 harness is test tooling: docstrings are not public API (NFR-008).
+"benchmarks/**" = ["D"]

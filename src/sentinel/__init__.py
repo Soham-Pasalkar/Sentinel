@@ -10,8 +10,16 @@ and framework adapters (C-16) are not implemented yet. See the README for
 limitations. Everything not listed in ``__all__`` is internal.
 """
 
+from sentinel.approval import (
+    ApprovalError,
+    ApprovalRequest,
+    ApprovalResponse,
+    Approver,
+    sign_approval,
+)
 from sentinel.client import AuditEvent, SentinelClient
 from sentinel.config import SentinelConfig
+from sentinel.delegation import DelegationError, DelegationToken
 from sentinel.exceptions import (
     AuditUnavailableError,
     ConfigurationError,
@@ -21,12 +29,19 @@ from sentinel.exceptions import (
 )
 from sentinel.models import Decision, Execution, PipelineResult, Severity, ToolGrant
 from sentinel.policy import SecurityPolicy
+from sentinel.tenancy import TenantContext, TenantContextError
 
 __all__ = [
+    "ApprovalError",
+    "ApprovalRequest",
+    "ApprovalResponse",
+    "Approver",
     "AuditEvent",
     "AuditUnavailableError",
     "ConfigurationError",
     "Decision",
+    "DelegationError",
+    "DelegationToken",
     "Execution",
     "InvalidRequestError",
     "PipelineResult",
@@ -35,9 +50,12 @@ __all__ = [
     "SentinelClient",
     "SentinelConfig",
     "SentinelError",
+    "TenantContext",
+    "TenantContextError",
     "Severity",
     "ToolGrant",
     "__version__",
+    "sign_approval",
 ]
 
 __version__ = "0.1.0.dev0"

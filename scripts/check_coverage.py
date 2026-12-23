@@ -6,7 +6,8 @@ Usage (after ``coverage run -m pytest`` and ``coverage json``)::
 
 Thresholds (NFR-006, approved by the owner 2026-11-18): branch coverage of at
 least 90% for each of ``policy.py``, ``proxy.py``, ``pipeline.py``,
-``paths.py``, ``audit.py``, ``store.py`` and (C-13, OD-9) ``detector.py``,
+``paths.py``, ``audit.py``, ``store.py``, (C-13, OD-9) ``detector.py`` and
+(G-2, G2-Q9) ``bounds.py``,
 measured per file, and at least 85% over every production module under
 ``src/sentinel``.
 
@@ -35,6 +36,7 @@ DEFAULT_SOURCE = REPO / "src" / "sentinel"
 #: Per-module minimum branch coverage, in percent (NFR-006).
 MODULE_THRESHOLDS: dict[str, int] = {
     "audit.py": 90,
+    "bounds.py": 90,
     "detector.py": 90,
     "paths.py": 90,
     "pipeline.py": 90,

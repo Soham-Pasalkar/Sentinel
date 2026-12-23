@@ -38,6 +38,7 @@ import os
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
+from sentinel.bounds import MAX_PATH_CHARS, PATH_LENGTH, RequestBoundsError
 from sentinel.exceptions import ConfigurationError, InvalidRequestError
 
 __all__ = [
@@ -93,14 +94,30 @@ def canonicalise(path: str) -> str:
     Returns:
         The canonical absolute path.
 
+    G-2 (D-32 rev. 23, C2.3 amended): the path and its canonical result are
+    each at most 4,096 characters (a Sentinel processing bound, not an OS
+    limit). This bounds the request's own path text only; the work of
+    following symlinks grows with the links reachable from the path and is
+    a documented residual. The rule is here, not in
+    ``_absolute_path_problem``, so grant-prefix registration (C2.1) is
+    unchanged.
+
     Raises:
         InvalidRequestError: the value is not a string, is empty, contains NUL,
             is relative (including ``~``), or cannot be encoded.
+        RequestBoundsError: the path or its canonical form is longer than
+            4,096 characters (an ``InvalidRequestError``; ``reverify``
+            reports ``False``).
     """
+    if type(path) is str and len(path) > MAX_PATH_CHARS:
+        raise RequestBoundsError(PATH_LENGTH)
     problem = _absolute_path_problem(path)
     if problem is not None:
         raise InvalidRequestError(f"path argument {problem}")
-    return os.path.realpath(path)
+    canonical = os.path.realpath(path)
+    if len(canonical) > MAX_PATH_CHARS:
+        raise RequestBoundsError(PATH_LENGTH)
+    return canonical
 
 
 def is_contained(canonical: str, prefixes: Iterable[str]) -> bool:
@@ -180,12 +197,18 @@ def reverify(canonical: str, prefixes: Iterable[str]) -> bool:
     remove, the time-of-check/time-of-use window: the tool's own ``open`` runs
     later.
 
+    A path whose re-resolution cannot complete is not verified either: a
+    ``RecursionError`` from ``os.path.realpath`` (a symlink chain longer than
+    the interpreter's recursion limit, possibly swapped in after the
+    gateway's check; Python 3.11/3.12) also returns ``False``. It must never
+    escape the proxy, which would break C1.8 on the sync entry (G-2 audit).
+
     Args:
         canonical: the canonical path recorded in the authorized action.
         prefixes: the grant's canonical prefixes.
     """
     try:
         again = canonicalise(canonical)
-    except InvalidRequestError:
+    except (InvalidRequestError, RecursionError):
         return False
     return again == canonical and is_contained(again, prefixes)

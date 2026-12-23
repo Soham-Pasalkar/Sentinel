@@ -142,7 +142,9 @@ def test_duplicate_name_is_rejected_and_the_original_kept(registry):
 
 def test_no_api_replaces_or_removes_a_registration(registry):
     public = {n for n in dir(registry) if not n.startswith("_")}
-    assert public == {"register", "lookup", "specs"}
+    # M-8 adds two read-only advisory views (SEC-014: still nothing replaces
+    # or removes a registration).
+    assert public == {"register", "lookup", "specs", "findings", "lookalikes"}
 
 
 def test_concurrent_registration_of_one_name_succeeds_exactly_once(registry):

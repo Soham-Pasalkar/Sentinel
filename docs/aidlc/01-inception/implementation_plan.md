@@ -401,6 +401,52 @@ Atomic per-agent counters with an injected clock; policy row 5. **Blocked by:** 
 #### Pre-release hardening item G-2 (rev. 29): request-size ceiling before detection
 Not started; needs a separate owner-approved change. The C-13 limits bound the detector only; REQUEST_RECEIVED masking, schema validation and canonical action encoding process the whole request first (threat model T-22). Recommended: a fixed, iterative, early-exit preflight in the pipeline before REQUEST_RECEIVED masking, with ceilings above the detector's limits (so `SCAN_INCOMPLETE` behaviour is unchanged), refusing with the existing `INVALID_REQUEST`; no public API change. **Blocks a production release, not C-13.** *(Rev. 32: still not started; a mandatory pre-release requirement, separate from the completed C-13 / G-1 / G-3 work.)*
 
+**Rev. 33 (2026-11-19): discovery and design done; implementation not authorized.** Assessment: `g2_request_bounds_assessment.md`. Proposed decision: D-32 (decision record rev. 22, *Proposed*). Owner questions: G2-Q1 to G2-Q10 (assessment §14).
+- **Findings beyond rev. 29:**
+  - REQUEST_RECEIVED masking is already bounded (G-3), so it is no longer a G-2 cost.
+  - Path canonicalisation (`realpath`) is quadratic in components: a 498,112-character path took 9.6 s and was ALLOWED.
+  - Large integers are unbounded in aggregate: 4,000 integers of about 4,300 digits took 4.7 s and were ALLOWED.
+  - The nesting refusal depth is stack-dependent.
+- **Proposed scope** (once approved; one increment):
+  - New internal `src/sentinel/bounds.py`: limits, iterative preflight, internal `RequestBoundsError(InvalidRequestError)` with a fixed `bound` name.
+  - `gateway.py`: step 1b preflight after the shape checks; tool-name rule before `registry.lookup`.
+  - `paths.py`: path length ≤ 4,096 before and after `realpath`.
+  - `pipeline.py`: REQUEST_COMPLETED `request_bound` detail, only if G2-Q4 is approved.
+  - `scripts/check_coverage.py`: `bounds.py` ≥ 90% (G2-Q9).
+  - Tests per testing strategy §20.
+  - Documentation: decision record §12 and D-32 status; requirements SEC-035; threat model T-22; README limitations; `NEXT_SESSION.md`.
+  - No dependency, no public API or configuration change; D-07, D-16, D-25, D-31 and the C-13 limits unchanged.
+- **Proposed limits:** depth 64; 100,000 nodes; 4,000,000 characters (G2-Q2: or 2,000,000); integers ≤ 14,285 bits each and ≤ 100,000 digits across integers wider than 64 bits; paths ≤ 4,096 characters; exact built-in types only; cycles refused.
+- **Acceptance:**
+  - every §20 test passes, with fail-before evidence on the current code for the measured cases (long path, large integers, depth, DAG);
+  - the compatibility guarantee of D-32 is tested;
+  - mutation checks of §20 are all caught;
+  - Ruff and format clean; NFR-006 gate passes;
+  - the D-32 resource figures are re-measured on the implementation and recorded.
+- **Blocked by:** D-32 and G2-Q1 to G2-Q10. **Still blocks a production release.**
+
+**Rev. 34 (2026-11-19): design Approved subject to conditions; implementation NOT authorized** (decision record §12, rev. 23; D-32 rev. 23 status block).
+- **Decisions:** G2-Q1, Q3, Q5 and Q9 Approved; Q2, Q4, Q6 and Q7 Approved subject to conditions; Q8 deferred to C-16; Q10 (implementation) not granted. Commit and push not authorized.
+- **Scope changes vs rev. 33:**
+  - the encoded-character limit (`encoded_chars`, 6,000,000);
+  - F1 (tool-name rule and registry lookup before the preflight; raw path values excluded from the character totals and limited to 4,096 inside the preflight);
+  - ten audit bound names;
+  - per-request (not process-wide) resource wording;
+  - the documented symlink residual.
+- **Before implementation can be authorized** (owner qualifications):
+  1. F1 specified on trusted registry metadata, with bounded tool-name validation and explicit schema/path-name consistency.
+  2. Runtime verification on Python 3.11, 3.12 and 3.13 on both Linux and macOS (not yet done: 3.13 and Linux were source- and data-level only).
+  3. A precise specification of integer accounting, traversal semantics and the audit metadata.
+- **Owner scope restrictions:** no public API change, no runtime dependency, no global concurrency semaphore, no A6.
+- **Documents still to align once the conditions are specified:** threat model T-22 (residual wording), testing strategy §20 (A11, F1, symlink tests), requirements SEC-035, README limitations.
+
+**Rev. 35 (2026-11-19): implemented locally, uncommitted** (decision record §12, rev. 24: implementation authorized; commit, push and CI not authorized).
+- **Code:** `bounds.py` (new); `gateway.py`; `paths.py` (`canonicalise` only); `pipeline.py`; `scripts/check_coverage.py`.
+- **Tests:** 268 new, including the G-2 audit's D-1 regression tests (testing strategy §20).
+- **Documentation:** SEC-035 (requirements rev. 26); T-22 (threat model rev. 19); testing strategy §20 (rev. 23, U-10 resolved); README; `NEXT_SESSION.md`.
+- **Local evidence (macOS, Python 3.11.14):** see testing strategy §20 and `NEXT_SESSION.md` §2d.
+- **Outstanding:** the six-environment CI run (owner qualification 2) and an independent review. **Still blocks a production release until verified.**
+
 ### C-16 — Framework adapter `wrap_tools`, Design B (M5) — rev. 3
 - **Scope:** replacement `StructuredTool`s for:
   - sync function tools;
@@ -509,3 +555,6 @@ G-0 → C-01 → C-02 → C-02b (experiments: done)
 | 30 | G-3 audit confidentiality implemented after the owner's approval (decision record §12, rev. 20); uncommitted |
 | 31 | F-1 remediation (FINDING evidence names only schema labels), F-2 documentation, F-3 canary extension (decision record §12, rev. 21); uncommitted |
 | 32 | C-13 / G-1 / G-3 / F-1 committed as `0864579`; CI run 44355443564 partially verified (macOS Python 3.12 and 3.13 not run: no hosted runner); G-2 still open; C-15 description line moved back under its heading |
+| 33 | G-2 discovery and design: assessment `g2_request_bounds_assessment.md`; D-32 proposed (decision record rev. 22); proposed scope, limits and acceptance under the G-2 subsection; not authorized |
+| 34 | G-2 owner decisions recorded (decision record rev. 23): D-32 design Approved subject to three qualifications, with A11, F1 and ten bound names; Q8 deferred to C-16; implementation, commit and push not authorized |
+| 35 | G-2 implemented locally (uncommitted): `bounds.py`, gateway, paths, pipeline, coverage gate, 268 tests, documentation alignment; CI matrix outstanding |
