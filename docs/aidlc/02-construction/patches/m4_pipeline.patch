@@ -1,0 +1,202 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -91,6 +91,7 @@
+     ConfigurationError,
+     InvalidRequestError,
+ )
++from sentinel.flow import FLOW_MODES, FlowInput, SessionStore, resolve_effect
+ from sentinel.gateway import ValidatedRequest, validate_request
+ from sentinel.identity import IdentityStore
+ from sentinel.models import (
+@@ -103,6 +104,7 @@
+     Decision,
+     Execution,
+     PipelineResult,
++    ToolSpec,
+ )
+ from sentinel.policy import PolicyEngine, SecurityPolicy
+ from sentinel.proxy import (
+@@ -161,6 +163,9 @@
+     #: The request's ``arguments`` object, kept in memory only, to compare
+     #: path arguments with their canonical form (G-3). Never persisted.
+     raw_arguments: Any = None
++    #: M-4: the session key and the tool's spec, for labels on release.
++    session_key: tuple[str, str] | None = None
++    spec: ToolSpec | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -344,9 +349,15 @@
+         detector: Any = None,
+         clock: Callable[[], datetime] = _utc_now,
+         new_request_id: Callable[[], str] = _new_request_id,
++        sessions: SessionStore | None = None,
++        flow_mode: str = "off",
+     ) -> None:
+         """Create a pipeline from long-lived components (one per process).
+ 
++        ``flow_mode`` ``"off"`` keeps the v1 policy rows; ``"enforce"`` or
++        ``"strict"`` adds the M-4 information-flow row, with labels kept in
++        ``sessions`` (a default ``SessionStore`` if omitted).
++
+         Raises:
+             ConfigurationError: a component has the wrong type.
+         """
+@@ -371,6 +382,12 @@
+         self._detector = detector
+         self._clock = clock
+         self._new_request_id = new_request_id
++        if flow_mode not in FLOW_MODES:
++            raise ConfigurationError("unknown information-flow mode")
++        if sessions is not None and type(sessions) is not SessionStore:
++            raise ConfigurationError("sessions must be a SessionStore")
++        self._flow_mode = flow_mode
++        self._sessions = None if flow_mode == "off" else (sessions or SessionStore())
+ 
+     @property
+     def registry(self) -> ToolRegistry:
+@@ -390,7 +407,56 @@
+     def close(self) -> None:
+         """Close the audit store. Later requests report ``AUDIT_UNAVAILABLE``."""
+         self._audit.store.close()
++
++    def end_session(self, agent_id: str, session_id: str) -> bool:
++        """Forget a session's information-flow labels (trusted code, M-4)."""
++        if type(agent_id) is not str or type(session_id) is not str:
++            raise TypeError("agent_id and session_id must be strings")
++        if self._sessions is None:
++            return False
++        return self._sessions.end((agent_id, session_id))
++
++    def _flow_input(self, flow: _Flow, validated: ValidatedRequest) -> FlowInput:
++        """The session's labels and this call's effect (M-4)."""
++        assert self._sessions is not None  # noqa: S101 - caller checks
++        request = validated.request
++        flow.session_key = (request.agent_id, request.session_id)
++        labels, valid = self._sessions.labels(flow.session_key)
++        tool = self._registry.lookup(validated.spec.name)
++        declared = (
++            None
++            if tool is None
++            else (
++                tool.effect_fn if tool.spec.effect == "per_call" else tool.spec.effect
++            )
++        )
++        if tool is not None and tool.spec.effect == "per_call" and declared is None:
++            declared = "external"
++        effect = resolve_effect(declared, lambda: validated.action.arguments)
++        return FlowInput(
++            effect=effect, labels=labels, valid=valid, mode=self._flow_mode
++        )
+ 
++    def _release_labels(self, flow: _Flow, outcome: ProxyOutcome) -> frozenset[str]:
++        """Labels that releasing this output adds to the session (M-4)."""
++        spec = flow.spec
++        labels: set[str] = set()
++        if spec is None or spec.output_trust is None:
++            # Unknown provenance changes decisions only in strict mode, so it
++            # is stored only there (no state for undeclared tools otherwise).
++            if self._flow_mode == "strict":
++                labels.add("unknown")
++        elif spec.output_trust == "untrusted":
++            labels.add("untrusted")
++        if spec is not None and spec.sensitive_output:
++            labels.add("sensitive")
++        detail = outcome.detail or {}
++        if detail.get("sensitive_data"):
++            labels.add("sensitive")  # the source held credentials or PII
++        if detail.get("control_tokens") or detail.get("invisible_text"):
++            labels.add("untrusted")  # the source carried manipulation markers
++        return frozenset(labels)
++
+     # --------------------------------------------------------- entries
+ 
+     def evaluate(self, raw: Mapping[str, Any]) -> PipelineResult:
+@@ -767,8 +833,17 @@
+                     return self._audit_failed(flow)
+ 
+             stage = "policy"
++            flow.spec = validated.spec
++            flow_input = (
++                None if self._sessions is None else self._flow_input(flow, validated)
++            )
+             decision = self._policy.evaluate(
+-                request, context, findings, validated.spec, action=validated.action
++                request,
++                context,
++                findings,
++                validated.spec,
++                action=validated.action,
++                flow=flow_input,
+             )
+             flow.decision = decision.decision
+             flow.policy_reason = decision.reason
+@@ -783,6 +858,8 @@
+             )
+             if changed:
+                 decision_detail["paths_canonicalised"] = changed
++            if flow_input is not None:
++                decision_detail["flow"] = flow_input.detail()
+             if not self._write(
+                 flow,
+                 DECISION,
+@@ -984,6 +1061,23 @@
+                 execution=Execution.SUCCEEDED,
+                 error_code=OUTPUT_FILTER_FAILED,
+             )
++
++        labels_added: frozenset[str] = frozenset()
++        if (
++            outcome.error_code is None
++            and outcome.output_released
++            and self._sessions is not None
++            and flow.session_key is not None
++        ):
++            # Labels are recorded before the output can reach the agent; if
++            # they cannot be, the output is withheld (M-4, fail closed).
++            labels_added = self._release_labels(flow, outcome)
++            if not self._sessions.add(flow.session_key, labels_added):
++                outcome = ProxyOutcome(
++                    error_code=OUTPUT_BLOCKED,
++                    execution=Execution.SUCCEEDED,
++                    detail={"mediation": "blocked", "cause": "session_capacity"},
++                )
+ 
+         if outcome.error_code == OUTPUT_BLOCKED:
+             # The output mediator withheld the output (C-14): a mediation
+@@ -1008,8 +1102,17 @@
+             )
+ 
+         reason = flow.policy_reason or ""
++        filtered_detail = outcome.detail
++        if self._sessions is not None and flow.spec is not None:
++            extra: dict[str, Any] = {}
++            if labels_added:
++                extra["labels"] = sorted(labels_added)
++            if flow.spec.output_trust is None:
++                extra["provenance"] = "unknown"
++            if extra:
++                filtered_detail = {**(outcome.detail or {}), **extra}
+         if not (
+-            self._write(flow, OUTPUT_FILTERED, detail=outcome.detail)
++            self._write(flow, OUTPUT_FILTERED, detail=filtered_detail)
+             and self._write(
+                 flow,
+                 REQUEST_COMPLETED,
+@@ -1252,6 +1355,16 @@
+             ),
+             detector=detector,
+             clock=clock,
++            flow_mode=config.information_flow,
++            sessions=(
++                None
++                if config.information_flow == "off"
++                else SessionStore(
++                    capacity=config.max_sessions,
++                    per_agent=config.max_sessions_per_agent,
++                    ttl_seconds=config.session_ttl_seconds,
++                )
++            ),
+         )
+     except BaseException:
+         store.close()

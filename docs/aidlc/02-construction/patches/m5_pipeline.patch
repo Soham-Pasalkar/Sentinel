@@ -1,0 +1,493 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -60,6 +60,15 @@
+ from datetime import UTC, datetime
+ from typing import Any
+ 
++from sentinel.approval import (
++    ApprovalError,
++    ApprovalInput,
++    ApprovalRequest,
++    ApprovalStore,
++    _Ticket,
++    binding_digest,
++    public_view,
++)
+ from sentinel.audit import (
+     DECISION,
+     ERROR,
+@@ -106,6 +115,7 @@
+     PipelineResult,
+     ToolSpec,
+ )
++from sentinel.output import OutputMediator
+ from sentinel.policy import PolicyEngine, SecurityPolicy
+ from sentinel.proxy import (
+     ExecutionProxy,
+@@ -166,6 +176,8 @@
+     #: M-4: the session key and the tool's spec, for labels on release.
+     session_key: tuple[str, str] | None = None
+     spec: ToolSpec | None = None
++    #: M-5: the ticket an explicit redemption names, if any.
++    redeem: str | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -351,6 +363,7 @@
+         new_request_id: Callable[[], str] = _new_request_id,
+         sessions: SessionStore | None = None,
+         flow_mode: str = "off",
++        approvals: ApprovalStore | None = None,
+     ) -> None:
+         """Create a pipeline from long-lived components (one per process).
+ 
+@@ -387,7 +400,17 @@
+         if sessions is not None and type(sessions) is not SessionStore:
+             raise ConfigurationError("sessions must be a SessionStore")
+         self._flow_mode = flow_mode
+-        self._sessions = None if flow_mode == "off" else (sessions or SessionStore())
++        # Not ``or``: an empty store is falsy (``__len__``).
++        if flow_mode == "off":
++            self._sessions = None
++        else:
++            self._sessions = sessions if sessions is not None else SessionStore()
++        if approvals is not None and type(approvals) is not ApprovalStore:
++            raise ConfigurationError("approvals must be an ApprovalStore")
++        # Not ``or``: an empty store is falsy (``__len__``).
++        self._approvals = approvals if approvals is not None else ApprovalStore()
++        self._approval_handler: Callable[[ApprovalRequest], Any] | None = None
++        self._definitions: dict[str, tuple[ToolSpec, str]] = {}
+ 
+     @property
+     def registry(self) -> ToolRegistry:
+@@ -412,10 +435,330 @@
+         """Forget a session's information-flow labels (trusted code, M-4)."""
+         if type(agent_id) is not str or type(session_id) is not str:
+             raise TypeError("agent_id and session_id must be strings")
++        for ticket in self._approvals.for_session((agent_id, session_id)):
++            if self._approvals.end(ticket, "revoked"):
++                self._ticket_event(ticket, "APPROVAL_INVALIDATED", "session_ended")
+         if self._sessions is None:
+             return False
+         return self._sessions.end((agent_id, session_id))
++
++    # ------------------------------------------------------- approvals (M-5)
++
++    @property
++    def approvals(self) -> ApprovalStore:
++        """The approval store (tickets and approvers)."""
++        return self._approvals
++
++    def set_approval_handler(
++        self, handler: Callable[[ApprovalRequest], Any] | None
++    ) -> None:
++        """Call ``handler`` with each new ticket's request (trusted code)."""
++        if handler is not None and not callable(handler):
++            raise ConfigurationError("approval handler must be callable or None")
++        self._approval_handler = handler
++
++    def _ticket_event(
++        self,
++        ticket: _Ticket,
++        event: str,
++        reason: str,
++        detail: dict[str, Any] | None = None,
++    ) -> bool:
++        """Record one lifecycle event under the ticket id; False if not committed."""
++        request = ticket.request
++        try:
++            self._audit.record(
++                event,
++                request_id=request.ticket_id,
++                agent_id=self._agent_column(request.agent_id),
++                session_id=request.session_id,
++                tool=request.tool,
++                reason=reason,
++                detail=detail,
++            )
++        except AuditUnavailableError:
++            return False
++        return True
++
++    def _expired(self, tickets: list[_Ticket]) -> None:
++        for ticket in tickets:
++            self._ticket_event(ticket, "APPROVAL_INVALIDATED", "expired")
++
++    def pending_approvals(
++        self, agent_id: str | None = None, session_id: str | None = None
++    ) -> tuple[ApprovalRequest, ...]:
++        """Pending requests, oldest first, optionally for one agent or session."""
++        tickets, expired = self._approvals.live()
++        self._expired(expired)
++        return tuple(
++            public_view(t)
++            for t in tickets
++            if t.state == "pending"
++            and (agent_id is None or t.request.agent_id == agent_id)
++            and (session_id is None or t.request.session_id == session_id)
++        )
++
++    def approval_state(self, ticket_id: str) -> str | None:
++        """A ticket's lifecycle state, or ``None`` if unknown."""
++        _, expired = self._approvals.get(ticket_id)
++        self._expired(expired)
++        return self._approvals.state(ticket_id)
++
++    def submit_approval(self, response: Any) -> str:
++        """Apply a signed decision; return the new state or raise ``ApprovalError``."""
++        _, expired = self._approvals.live()
++        self._expired(expired)
++        try:
++            ticket = self._approvals.verify(response, self._identity._is_registered)
++        except ApprovalError as refused:
++            ticket_id = getattr(response, "ticket_id", None)
++            live = self._approvals.get(ticket_id)[0] if type(ticket_id) is str else None
++            if live is not None:
++                self._ticket_event(
++                    live,
++                    "APPROVAL_REFUSED",
++                    "APPROVAL_REFUSED",
++                    {"cause": refused.cause},
++                )
++            raise
++        try:
++            state = self._approvals.decide(
++                ticket, response.decision, response.approver_id
++            )
++        except ApprovalError as refused:
++            if refused.cause == "expired":
++                self._ticket_event(ticket, "APPROVAL_INVALIDATED", "expired")
++            raise
++        if not self._ticket_event(
++            ticket,
++            "APPROVAL_DECIDED",
++            state.upper(),
++            {"decision": response.decision, "approver": response.approver_id},
++        ):
++            # An unrecorded approval must not be usable (fail closed).
++            self._approvals.end(ticket, "invalidated")
++            raise ApprovalError("audit_unavailable")
++        return state
+ 
++    def revoke_approval(self, ticket_id: str) -> bool:
++        """Revoke a pending or approved ticket (trusted code)."""
++        ticket, expired = self._approvals.get(ticket_id)
++        self._expired(expired)
++        if ticket is None or not self._approvals.end(ticket, "revoked"):
++            return False
++        self._ticket_event(ticket, "APPROVAL_INVALIDATED", "revoked")
++        return True
++
++    def _redeemable(self, ticket_id: str) -> dict[str, Any]:
++        if type(ticket_id) is not str:
++            raise TypeError("ticket_id must be a string")
++        ticket, expired = self._approvals.get(ticket_id)
++        self._expired(expired)
++        if ticket is None or ticket.state != "approved":
++            raise ApprovalError(self._approvals.state(ticket_id) or "unknown_ticket")
++        raw: dict[str, Any] = {
++            "agent_id": ticket.request.agent_id,
++            "session_id": ticket.request.session_id,
++            "tool": ticket.request.tool,
++            "arguments": ticket.arguments,
++        }
++        if ticket.auth_token is not None:
++            raw["auth_token"] = ticket.auth_token.get_secret_value()
++        if ticket.tool_call_id is not None:
++            raw["tool_call_id"] = ticket.tool_call_id
++        return raw
++
++    def redeem(self, ticket_id: str) -> PipelineResult:
++        """Run the exact action of an approved ticket, after full revalidation."""
++        raw = self._redeemable(ticket_id)
++        return self.evaluate(raw, _redeem=ticket_id)
++
++    async def redeem_async(self, ticket_id: str) -> PipelineResult:
++        """Async counterpart of ``redeem`` (internal, for adapters)."""
++        raw = self._redeemable(ticket_id)
++        return await self.evaluate_async(raw, _redeem=ticket_id)
++
++    def _definition(self, spec: ToolSpec) -> str:
++        """A fingerprint of the tool's registered definition."""
++        cached = self._definitions.get(spec.name)
++        if cached is not None and cached[0] is spec:
++            return cached[1]
++        digest = binding_digest(
++            {
++                "name": spec.name,
++                "destructive": spec.destructive,
++                "path_args": list(spec.path_args),
++                "effect": spec.effect,
++                "output_trust": spec.output_trust,
++                "sensitive_output": spec.sensitive_output,
++                "schema": spec.arg_schema.model_json_schema(),
++            }
++        )
++        self._definitions[spec.name] = (spec, digest)
++        return digest
++
++    def _binding(
++        self, validated: ValidatedRequest, flow_input: FlowInput | None, reason: str
++    ) -> str:
++        """The approval binding of this exact call in its current context."""
++        request = validated.request
++        settings = self._policy.policy
++        return binding_digest(
++            {
++                "v": 1,
++                "agent": request.agent_id,
++                "session": request.session_id,
++                "tool": validated.spec.name,
++                "definition": self._definition(validated.spec),
++                "arguments": validated.action.arguments,
++                "effect": None if flow_input is None else flow_input.effect,
++                "labels": None if flow_input is None else sorted(flow_input.labels),
++                "context_valid": None if flow_input is None else flow_input.valid,
++                "flow_mode": self._flow_mode,
++                "policy": {
++                    "version": settings.version,
++                    "deny_at_severity": int(settings.deny_at_severity),
++                    "require_approval_for_destructive": (
++                        settings.require_approval_for_destructive
++                    ),
++                },
++                "reason": reason,
++            }
++        )
++
++    def _approval_request(
++        self,
++        validated: ValidatedRequest,
++        flow_input: FlowInput | None,
++        reason: str,
++        binding: str,
++    ) -> Callable[[str, datetime, datetime], ApprovalRequest]:
++        request = validated.request
++        try:
++            shown = OutputMediator()(validated.action.arguments).value
++        except Exception:  # noqa: BLE001 - shown only if it is safe to show
++            shown = None
++
++        def make(
++            ticket_id: str, created: datetime, expires: datetime
++        ) -> ApprovalRequest:
++            return ApprovalRequest(
++                ticket_id=ticket_id,
++                binding=binding,
++                agent_id=request.agent_id,
++                session_id=request.session_id,
++                tool=validated.spec.name,
++                effect="unknown" if flow_input is None else flow_input.effect,
++                destructive=validated.spec.destructive,
++                reason=reason,
++                labels=() if flow_input is None else tuple(sorted(flow_input.labels)),
++                arguments=shown,
++                created_at=created,
++                expires_at=expires,
++            )
++
++        return make
++
++    def _approve(
++        self,
++        flow: _Flow,
++        validated: ValidatedRequest,
++        context: Any,
++        findings: tuple[Any, ...],
++        flow_input: FlowInput | None,
++        decision: Any,
++    ) -> tuple[Any, dict[str, Any]]:
++        """Open, decide or redeem the ticket for a REQUIRE_APPROVAL (M-5).
++
++        Returns the final decision (ALLOW ``APPROVED`` only after a verified
++        ticket for exactly this binding was consumed) and the audit detail.
++        """
++        reason = decision.reason
++        binding = self._binding(validated, flow_input, reason)
++        if flow.redeem is not None:
++            ticket, expired = self._approvals.get(flow.redeem)
++            self._expired(expired)
++            if ticket is None:
++                state = self._approvals.state(flow.redeem) or "unknown"
++                return decision, {"ticket": flow.redeem, "state": state}
++            if ticket.request.binding != binding:
++                # Something security-relevant changed since the request.
++                if self._approvals.end(ticket, "invalidated"):
++                    self._ticket_event(ticket, "APPROVAL_INVALIDATED", "stale")
++                return decision, {"ticket": flow.redeem, "state": "invalidated"}
++        else:
++            request = validated.request
++            ticket, created, expired = self._approvals.open(
++                binding=binding,
++                make=self._approval_request(validated, flow_input, reason, binding),
++                arguments=validated.action.arguments,
++                tool_call_id=request.tool_call_id,
++                auth_token=request.auth_token,
++                origin_request_id=flow.request_id,
++                key=(request.agent_id, request.session_id),
++            )
++            self._expired(expired)
++            if ticket is None:
++                return decision, {"state": "capacity"}
++            if created:
++                if not self._ticket_event(
++                    ticket,
++                    "APPROVAL_REQUESTED",
++                    reason,
++                    {
++                        "request_id": flow.request_id,
++                        "effect": ticket.request.effect,
++                        "labels": list(ticket.request.labels),
++                    },
++                ):
++                    self._approvals.end(ticket, "invalidated")
++                    tid = ticket.request.ticket_id
++                    return decision, {"ticket": tid, "state": "invalidated"}
++                self._ask(ticket)
++        tid = ticket.request.ticket_id
++        if ticket.state != "approved":
++            return decision, {"ticket": tid, "state": ticket.state}
++        if not self._approvals.consume(ticket, binding):
++            state = self._approvals.state(tid) or "unknown"
++            return decision, {"ticket": tid, "state": state}
++        if not self._ticket_event(
++            ticket, "APPROVAL_CONSUMED", reason, {"request_id": flow.request_id}
++        ):
++            # Consumed but unrecorded: it is spent and nothing runs.
++            return decision, {"ticket": tid, "state": "consumed_unaudited"}
++        approved = self._policy.evaluate(
++            validated.request,
++            context,
++            findings,
++            validated.spec,
++            action=validated.action,
++            flow=flow_input,
++            approval=ApprovalInput(reason=reason),
++        )
++        return approved, {"ticket": tid, "state": "consumed"}
++
++    def _ask(self, ticket: _Ticket) -> None:
++        """Give a new ticket to the approval handler; failures fail closed."""
++        handler = self._approval_handler
++        if handler is None:
++            return
++        try:
++            response = handler(public_view(ticket))
++        except Exception:  # noqa: BLE001 - the ticket stays pending
++            self._ticket_event(
++                ticket,
++                "APPROVAL_REFUSED",
++                "APPROVAL_REFUSED",
++                {"cause": "handler_failed"},
++            )
++            return
++        if response is None:
++            return  # decided later, out of band
++        try:
++            self.submit_approval(response)
++        except ApprovalError:
++            return  # recorded by submit_approval where a ticket exists
++
+     def _flow_input(self, flow: _Flow, validated: ValidatedRequest) -> FlowInput:
+         """The session's labels and this call's effect (M-4)."""
+         assert self._sessions is not None  # noqa: S101 - caller checks
+@@ -459,9 +802,11 @@
+ 
+     # --------------------------------------------------------- entries
+ 
+-    def evaluate(self, raw: Mapping[str, Any]) -> PipelineResult:
++    def evaluate(
++        self, raw: Mapping[str, Any], *, _redeem: str | None = None
++    ) -> PipelineResult:
+         """Evaluate and, if allowed, execute one request (sync tools)."""
+-        prepared = self._prepare(raw, asynchronous=False)
++        prepared = self._prepare(raw, asynchronous=False, redeem=_redeem)
+         if isinstance(prepared, PipelineResult):
+             return prepared
+         try:
+@@ -473,7 +818,9 @@
+             raise
+         return self._complete(prepared, outcome)
+ 
+-    async def evaluate_async(self, raw: Mapping[str, Any]) -> PipelineResult:
++    async def evaluate_async(
++        self, raw: Mapping[str, Any], *, _redeem: str | None = None
++    ) -> PipelineResult:
+         """Internal async counterpart of ``evaluate`` (D-30; not a stable API).
+ 
+         See the module docstring and I-28 for the lifecycle. No SQLite or
+@@ -484,7 +831,7 @@
+         loop = owner[0]
+         handoff = _Handoff(loop)
+         try:
+-            job = self._submit(loop, self._prepare_job, raw, handoff)
++            job = self._submit(loop, self._prepare_job, raw, handoff, _redeem)
+         except Exception as exc:
+             # K1b. If the executor queued the job before failing, the worker
+             # finds the request ORPHANED and never executes the tool.
+@@ -590,10 +937,12 @@
+         except BaseException as exc:
+             return _JobResult(error=exc)
+ 
+-    def _prepare_job(self, raw: Mapping[str, Any], handoff: _Handoff) -> _JobResult:
++    def _prepare_job(
++        self, raw: Mapping[str, Any], handoff: _Handoff, redeem: str | None = None
++    ) -> _JobResult:
+         """REQUEST_RECEIVED … EXECUTION_STARTED; a sync-only tool also runs."""
+         try:
+-            prepared = self._prepare(raw, asynchronous=True)
++            prepared = self._prepare(raw, asynchronous=True, redeem=redeem)
+         except BaseException as exc:
+             handoff.no_claim()  # ``_prepare`` closed any claim itself
+             self._warn_if_detached(handoff, exc)
+@@ -779,10 +1128,11 @@
+     # ------------------------------------------------ pre-execution
+ 
+     def _prepare(
+-        self, raw: Mapping[str, Any], *, asynchronous: bool
++        self, raw: Mapping[str, Any], *, asynchronous: bool, redeem: str | None = None
+     ) -> _Prepared | PipelineResult:
+         """REQUEST_RECEIVED … EXECUTION_STARTED; sync, blocking."""
+         flow = _Flow(request_id=self._new_request_id(), received_at=self._clock())
++        flow.redeem = redeem
+         stage = "request"
+         try:
+             flow.columns = self._raw_columns(raw)
+@@ -845,6 +1195,15 @@
+                 action=validated.action,
+                 flow=flow_input,
+             )
++            approval_detail = None
++            if decision.decision is Decision.REQUIRE_APPROVAL and (
++                self._approvals.enabled or flow.redeem is not None
++            ):
++                stage = "approval"
++                decision, approval_detail = self._approve(
++                    flow, validated, context, findings, flow_input, decision
++                )
++                stage = "policy"
+             flow.decision = decision.decision
+             flow.policy_reason = decision.reason
+             flow.digest = decision.action.digest
+@@ -860,6 +1219,8 @@
+                 decision_detail["paths_canonicalised"] = changed
+             if flow_input is not None:
+                 decision_detail["flow"] = flow_input.detail()
++            if approval_detail is not None:
++                decision_detail["approval"] = approval_detail
+             if not self._write(
+                 flow,
+                 DECISION,
+@@ -1356,6 +1717,12 @@
+             detector=detector,
+             clock=clock,
+             flow_mode=config.information_flow,
++            approvals=ApprovalStore(
++                ttl_seconds=config.approval_ttl_seconds,
++                capacity=config.max_pending_approvals,
++                per_session=config.max_pending_approvals_per_session,
++                per_agent=config.max_pending_approvals_per_agent,
++            ),
+             sessions=(
+                 None
+                 if config.information_flow == "off"

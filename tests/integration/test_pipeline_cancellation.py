@@ -801,7 +801,9 @@ def test_internal_error_whose_record_cannot_be_submitted(env, monkeypatch):
     real_submit = env.pipeline._submit
 
     def submit(loop, fn, *args):
-        if fn == env.pipeline._internal_error_job:
+        # M-0: the closing job was renamed (_internal_error_job ->
+        # _proxy_error_job) when it began classifying by the run's state.
+        if fn == env.pipeline._proxy_error_job:
             raise RuntimeError("cannot schedule new futures after shutdown")
         return real_submit(loop, fn, *args)
 

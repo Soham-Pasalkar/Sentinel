@@ -64,6 +64,7 @@ def test_project_thresholds_are_the_approved_ones():
         "audit.py": 90,
         "store.py": 90,
         "detector.py": 90,  # C-13, OD-9 (owner 2026-11-18)
+        "bounds.py": 90,  # G-2, G2-Q9 (owner 2026-11-19)
     }
     assert cc.OVERALL_THRESHOLD == 85
 

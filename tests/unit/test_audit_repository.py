@@ -14,7 +14,9 @@ import pytest
 from sentinel import audit as audit_module
 from sentinel import store as store_module
 from sentinel.audit import (
+    APPROVAL_EVENT_TYPES,
     DECISION,
+    DELEGATION_EVENT_TYPES,
     ERROR,
     EVENT_TYPES,
     EXECUTION_STARTED,
@@ -26,6 +28,7 @@ from sentinel.audit import (
     REQUEST_COMPLETED,
     REQUEST_RECEIVED,
     AuditLogger,
+    reconstruct,
 )
 from sentinel.exceptions import (
     AuditIntegrityError,
@@ -309,6 +312,12 @@ def test_no_update_or_delete_api():
         "close",
         "path",
         "durable",
+        # M-10: read-only chain views and a bounded export read.
+        "chained",
+        "checkpoint",
+        "head",
+        "last_seq",
+        "read_after",
     }
 
 
@@ -633,7 +642,19 @@ def test_every_c43_event_type_can_be_recorded(logger):
         action_digest=digest,
         execution=Execution.SUCCEEDED,
     )
-    assert {r.event_type for r in logger.store.read()} == EVENT_TYPES
+    # The C4.3 request events; the M-5 approval events are added separately.
+    assert {r.event_type for r in logger.store.read()} == (
+        EVENT_TYPES - APPROVAL_EVENT_TYPES - DELEGATION_EVENT_TYPES
+    )
+
+
+def test_every_approval_event_type_can_be_recorded_and_is_not_a_request(logger):
+    lifecycle = APPROVAL_EVENT_TYPES | DELEGATION_EVENT_TYPES
+    for event in sorted(lifecycle):
+        logger.record(event, request_id="apr_t", reason="DESTRUCTIVE_TOOL")
+    rows = logger.store.read()
+    assert {r.event_type for r in rows} == lifecycle
+    assert reconstruct(rows) == {}  # approval events never form a request
 
 
 def test_operational_refusal_and_audit_unavailable_keep_their_meaning(logger):

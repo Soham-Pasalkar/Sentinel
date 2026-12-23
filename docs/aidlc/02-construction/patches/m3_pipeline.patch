@@ -1,0 +1,43 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -97,6 +97,7 @@
+     AUDIT_UNAVAILABLE,
+     INTERNAL_ERROR,
+     INVALID_REQUEST,
++    OUTPUT_BLOCKED,
+     OUTPUT_FILTER_FAILED,
+     TOOL_FAILED,
+     Decision,
+@@ -984,9 +985,31 @@
+                 error_code=OUTPUT_FILTER_FAILED,
+             )
+ 
++        if outcome.error_code == OUTPUT_BLOCKED:
++            # The output mediator withheld the output (C-14): a mediation
++            # decision, audited with its fixed cause; the tool did run.
++            if not (
++                self._write(flow, OUTPUT_WITHHELD, detail=outcome.detail)
++                and self._write(
++                    flow,
++                    REQUEST_COMPLETED,
++                    **self._allow_fields(flow),
++                    reason=OUTPUT_BLOCKED,
++                    execution=Execution.SUCCEEDED,
++                )
++            ):
++                return self._audit_failed(flow, Execution.SUCCEEDED)
++            return self._result(
++                flow,
++                decision=Decision.ALLOW,
++                reason=OUTPUT_BLOCKED,
++                execution=Execution.SUCCEEDED,
++                error_code=OUTPUT_BLOCKED,
++            )
++
+         reason = flow.policy_reason or ""
+         if not (
+-            self._write(flow, OUTPUT_FILTERED)
++            self._write(flow, OUTPUT_FILTERED, detail=outcome.detail)
+             and self._write(
+                 flow,
+                 REQUEST_COMPLETED,

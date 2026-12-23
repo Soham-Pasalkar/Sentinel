@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -71,6 +71,30 @@ DESTRUCTIVE_TOOL = "DESTRUCTIVE_TOOL"
 ALLOWED = "ALLOWED"
 TOOL_FAILED = "TOOL_FAILED"
 OUTPUT_FILTER_FAILED = "OUTPUT_FILTER_FAILED"
+#: The output mediator withheld the output (C-14); the tool did run.
+OUTPUT_BLOCKED = "OUTPUT_BLOCKED"
+#: M-4 information-flow reasons (REQUIRE_APPROVAL; policy reasons, not refusals).
+SENSITIVE_CONTEXT = "SENSITIVE_CONTEXT"
+UNTRUSTED_CONTEXT = "UNTRUSTED_CONTEXT"
+SESSION_CONTEXT_INVALID = "SESSION_CONTEXT_INVALID"
+#: M-5: ALLOW because a human approved exactly this action (C1.5 row 6c).
+APPROVED = "APPROVED"
+#: M-6: a session or agent budget is spent (C1.5 row 5; proposed in AR-7).
+BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+#: M-6: the tool did not finish within its time limit (after execution began).
+TOOL_TIMEOUT = "TOOL_TIMEOUT"
+#: M-7: the delegated authority ended between the decision and the tool
+#: entry (revoked or expired); an operational refusal (AR-7 proposal).
+INVALID_DELEGATION = "INVALID_DELEGATION"
+#: M-8 (Decision B, approved 2026-11-19): the tool's registered definition
+#: no longer matches its snapshot; an operational refusal, nothing ran.
+TOOL_DEFINITION_CHANGED = "TOOL_DEFINITION_CHANGED"
+#: M-9: a deployment policy rule denied the call or requires approval for it
+#: (a policy reason; contract change K, pending owner confirmation).
+POLICY_RULE = "POLICY_RULE"
+#: Contract A (approved, decision record §12 rev. 28): a framework guard
+#: refused a call to a tool that is not a Sentinel tool, before evaluation.
+UNPROTECTED_TOOL = "UNPROTECTED_TOOL"
 
 #: Error codes allowed when ``decision`` is ``None`` (C1.6 rev. 6 invariant).
 NULL_DECISION_CODES = frozenset(
@@ -83,6 +107,9 @@ NULL_DECISION_CODES = frozenset(
         DECISION_ALREADY_USED,
         DUPLICATE_TOOL_CALL,
         GUARD_CAPACITY_EXHAUSTED,
+        INVALID_DELEGATION,
+        TOOL_DEFINITION_CHANGED,
+        UNPROTECTED_TOOL,
     }
 )
 
@@ -95,6 +122,9 @@ REFUSAL_CODES = frozenset(
         DECISION_ALREADY_USED,
         DUPLICATE_TOOL_CALL,
         GUARD_CAPACITY_EXHAUSTED,
+        INVALID_DELEGATION,
+        TOOL_DEFINITION_CHANGED,
+        UNPROTECTED_TOOL,
     }
 )
 
@@ -193,6 +223,18 @@ class ToolSpec(BaseModel):
     arg_schema: type[BaseModel]
     destructive: bool
     path_args: tuple[NonEmptyStr, ...] = ()
+    #: M-4 (proposed AR-2/AR-3): declared by trusted code at registration.
+    #: ``effect``: ``external``, ``internal``, ``none``, ``per_call`` (a
+    #: classifier decides per call) or ``None`` (undeclared: unknown).
+    effect: Literal["external", "internal", "none", "per_call"] | None = None
+    #: ``output_trust``: ``trusted``, ``untrusted`` or ``None`` (unknown).
+    output_trust: Literal["trusted", "untrusted"] | None = None
+    sensitive_output: bool = False
+    #: M-6: per-call time limit (seconds), a per-session call limit and the
+    #: group sharing that limit (default: the tool's own name).
+    timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+    call_limit: Annotated[int, Field(gt=0)] | None = None
+    limit_group: NonEmptyStr | None = None
 
     @model_validator(mode="after")
     def _check_schema(self) -> ToolSpec:

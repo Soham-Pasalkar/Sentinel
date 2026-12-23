@@ -208,6 +208,31 @@ def test_public_signatures_are_stable():
         "path_args",
         "sync_fn",
         "async_fn",
+        # M-4 (additive, keyword-only, defaulted; pending AR-2/AR-3).
+        "effect",
+        "output_trust",
+        "sensitive_output",
+        # M-6 (additive, keyword-only, defaulted; change H).
+        "timeout_seconds",
+        "call_limit",
+        "limit_group",
+        # M-8 (additive, keyword-only, defaulted; change J).
+        "description",
+    ]
+    params = sig(SentinelClient.register_tool).parameters
+    assert params["description"].default is None
+    assert params["description"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert [
+        params[n].default for n in ("effect", "output_trust", "sensitive_output")
+    ] == [
+        None,
+        None,
+        False,
+    ]
+    assert list(sig(SentinelClient.end_session).parameters) == [
+        "self",
+        "agent_id",
+        "session_id",
     ]
     assert list(sig(SentinelClient.register_agent).parameters) == [
         "self",
@@ -217,7 +242,13 @@ def test_public_signatures_are_stable():
         "disabled",
         "grants",
     ]
-    assert list(sig(SentinelClient.evaluate_request).parameters) == ["self", "raw"]
+    # M-7 adds a keyword-only, defaulted ``delegation`` (change I).
+    assert list(sig(SentinelClient.evaluate_request).parameters) == [
+        "self",
+        "raw",
+        "delegation",
+    ]
+    assert sig(SentinelClient.evaluate_request).parameters["delegation"].default is None
     params = sig(SentinelClient.audit_events).parameters
     assert list(params) == ["self", "request_id", "limit"]
     assert (params["request_id"].default, params["limit"].default) == (None, 100)
@@ -242,6 +273,27 @@ def test_no_public_async_entry_or_internal_access():
         "evaluate_request",
         "audit_events",
         "close",
+        "end_session",  # M-4
+        # M-5 approvals (additive; pending owner confirmation, change G).
+        "register_approver",
+        "set_approval_handler",
+        "pending_approvals",
+        "submit_approval",
+        "redeem_approval",
+        "revoke_approval",
+        "approval_state",
+        # M-7 delegation (additive; change I).
+        "delegate",
+        "revoke_delegation",
+        "revoke_delegations_issued_by",
+        "delegation_status",
+        # M-8 definition integrity (additive, read-only; change J).
+        "tool_definition",
+        # M-9 shadow mode (additive; change K).
+        "set_shadow_policy",
+        # M-11 tenant views (approved; additive).
+        "for_tenant",
+        "tenant",
     }
     assert not any(
         inspect.iscoroutinefunction(getattr(SentinelClient, n)) for n in public

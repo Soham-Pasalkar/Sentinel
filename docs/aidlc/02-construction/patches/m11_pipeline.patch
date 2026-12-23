@@ -1,0 +1,87 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -150,6 +150,7 @@
+ from sentinel.registry import ToolRegistry
+ from sentinel.resources import Limits, Refusal, ResourceGovernor
+ from sentinel.store import AuditStore
++from sentinel.tenancy import SINGLE_TENANT, TenantContext
+ 
+ __all__ = ["Pipeline", "build_pipeline"]
+ 
+@@ -441,6 +442,7 @@
+         approvals: ApprovalStore | None = None,
+         resources: ResourceGovernor | None = None,
+         delegations: DelegationStore | None = None,
++        tenant: TenantContext = SINGLE_TENANT,
+     ) -> None:
+         """Create a pipeline from long-lived components (one per process).
+ 
+@@ -460,6 +462,10 @@
+         ):
+             if type(value) is not cls:
+                 raise ConfigurationError("pipeline component has the wrong type")
++        if type(tenant) is not TenantContext:
++            raise ConfigurationError("tenant must be a TenantContext")
++        #: M-11: every store of this pipeline belongs to this one tenant.
++        self._tenant = tenant
+         if detector is None:
+             detector = NullDetector()
+         if not callable(getattr(detector, "analyze", None)):
+@@ -826,6 +832,11 @@
+         """The approval store (tickets and approvers)."""
+         return self._approvals
+ 
++    @property
++    def tenant(self) -> TenantContext:
++        """The tenant this pipeline's state belongs to (M-11)."""
++        return self._tenant
++
+     def refuse_unprotected(
+         self,
+         *,
+@@ -1074,6 +1085,8 @@
+         return binding_digest(
+             {
+                 "v": 1,
++                # M-11: an approval never matches another tenant's action.
++                "tenant": self._tenant.tenant_id,
+                 "agent": request.agent_id,
+                 "session": request.session_id,
+                 "tool": validated.spec.name,
+@@ -1901,8 +1914,11 @@
+             if run.state != "refused":
+                 definition = flow.tool.definition
+                 executed = run._tool
++                registry = self._registry
+                 run.integrity_check = lambda: (
+-                    definition.belongs_to(executed)
++                    # M-11: still this tenant's registration at entry.
++                    registry.lookup(executed.spec.name) is executed
++                    and definition.belongs_to(executed)
+                     and definition.verify() is None
+                     and definition.verify_remote()
+                 )
+@@ -2372,6 +2388,7 @@
+     output_filter: Callable[[Any], Any],
+     detector: Any = None,
+     clock: Callable[[], datetime] = _utc_now,
++    tenant: TenantContext = SINGLE_TENANT,
+ ) -> Pipeline:
+     """Build a pipeline with one long-lived store, identity, guard and proxy.
+ 
+@@ -2430,6 +2447,7 @@
+                 capacity=config.max_delegations,
+                 per_session=config.max_delegations_per_session,
+                 max_ttl_seconds=config.max_delegation_ttl_seconds,
++                tenant=tenant.tenant_id,
+             ),
+             resources=ResourceGovernor(
+                 Limits(
+@@ -2457,6 +2475,7 @@
+                     ttl_seconds=config.session_ttl_seconds,
+                 )
+             ),
++            tenant=tenant,
+         )
+     except BaseException:
+         store.close()

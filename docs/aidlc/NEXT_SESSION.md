@@ -18,7 +18,7 @@ Sentinel is an in-process Python library that sits between AI agents and their t
 
 The pipeline (C-11) is the only audit writer. It commits every C4.3 event to SQLite (C-09) before the next stage runs, and maps outcomes to `PipelineResult` (C1.6). `audit_events` gives bounded, read-only access to the audit (D-17). Everything outside `sentinel.__all__` is internal, including the async pipeline entry (D-30).
 
-**Not implemented:** the G-2 request-size limit (a mandatory pre-release requirement, §2d), real output filtering (C-14), rate limits (C-15, FR-019) and the alert manager (C-15, FR-020), framework adapters for LangGraph and LangChain (C-16), and release readiness (C-18).
+**Implemented locally, not yet committed or CI-verified:** the G-2 request resource bounds (§2d). **Not implemented:** real output filtering (C-14), rate limits (C-15, FR-019) and the alert manager (C-15, FR-020), framework adapters for LangGraph and LangChain (C-16), and release readiness (C-18).
 
 ## 2. Increment status and commits
 
@@ -48,7 +48,22 @@ Decision and documentation commits, in order: `bde7265`, `6c1ef3e`, `f64c8f6`, `
 
 ### 2d. Release boundary (2026-11-18)
 
-**G-2 (mandatory pre-release requirement, not started):** there is no request-size limit before the expensive request processing: REQUEST_RECEIVED masking, schema validation and canonical action encoding handle the whole request before the detector's limits apply (threat model T-22; implementation plan, G-2). It needs its own owner-approved change and is separate from the completed C-13 / G-1 / G-3 work. Sentinel is **not release-ready**.
+**G-2 (mandatory pre-release requirement): implemented locally on 2026-11-19, uncommitted.**
+- **Decisions:** the owner approved D-32 (Q1–Q9, decision record §12 rev. 23) and authorized implementation without commit, push or CI.
+- **Implementation:**
+  - `bounds.py` (new, internal): the iterative preflight;
+  - `gateway.py`: tool-name rule, registry lookup, the preflight with registered path exemptions (F1), all before validation;
+  - `paths.py`: 4,096-character raw and canonical path limits in `canonicalise` only;
+  - `pipeline.py`: REQUEST_COMPLETED detail `{"request_bound": <name>}` for G-2 refusals only;
+  - `scripts/check_coverage.py`: `bounds.py` at 90%.
+- **Tests:** 268 new, including the G-2 audit's D-1 regression tests (testing strategy §20).
+- **Local evidence (macOS, Python 3.11.14):** full suite 1,901 passed, 1 xfailed at the end of the G-2 audit; Ruff and format clean; NFR-006 gate passed; fail-before 12 failed / 24 passed against the pre-G-2 code; 36 of 36 mutants killed.
+- **Outstanding before release:**
+  - the six-environment CI verification (Linux and macOS × 3.11, 3.12, 3.13), which needs commit and push authorization;
+  - an independent review of the diff.
+- **Residuals (README, T-22):** the bound is per request, not process-wide; symlink expansion during path resolution is not bounded.
+- **M-0 (2026-11-19, uncommitted):** the audit's execution-lifecycle defects D-2 (a sync post-entry `Exception` escaped the entry point) and D-3 (an async-native post-entry `Exception` was recorded as `not_started`) are fixed in `pipeline.py` (`_after_proxy_exception`). 28 tests in `tests/security/test_execution_lifecycle.py`. Full suite 1,929 passed, 1 xfailed (macOS, Python 3.11.14 and 3.12.13). The C4.3 footnote change awaits owner confirmation.
+- Sentinel is **not release-ready**.
 
 **Outstanding planned work:** C-14 (output filtering), C-15 (rate limits, FR-019; and the alert manager, FR-020), C-16 (framework adapters), then C-18 (release readiness). These are planned increments; not all of them are prerequisites for the next development checkpoint, and none has a scheduled date.
 

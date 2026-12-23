@@ -47,6 +47,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]" -c constraints-dev.txt
+      # G-2 (qualification 2, addendum §8): record the interpreter and the
+      # Unicode database that the pinned serializer/NFKC lemma tests ran on.
+      - name: Record interpreter and Unicode versions
+        run: python -c "import platform, sys, unicodedata; print(platform.platform(), sys.version, 'unicode', unicodedata.unidata_version)"
       # The full suite runs under coverage.py with branch measurement
       # ([tool.coverage.run] in pyproject.toml), on the installed source of
       # this exact checkout. A test failure fails this step (coverage run
@@ -54,7 +58,8 @@ jobs:
       - name: Run tests with branch coverage
         run: coverage run -m pytest
       # NFR-006 (approved 2026-11-18): >= 90% branch coverage for each of
-      # policy, proxy, pipeline, paths, audit and store; >= 85% overall.
+      # policy, proxy, pipeline, paths, audit, store, detector (OD-9) and
+      # bounds (G2-Q9); >= 85% overall.
       # A missed threshold or an unmeasured module fails the job.
       - name: Enforce branch-coverage thresholds
         run: |

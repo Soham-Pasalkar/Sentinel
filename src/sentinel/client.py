@@ -14,12 +14,13 @@ proxy, and audit events are written only by the pipeline. There is no public
 async method (D-30) and no way to reach the pipeline, proxy or store through
 the client.
 
-Until C-14 the output filter is an explicit pass-through, and until C-13 the
-detector finds nothing: neither is a security control yet.
+Every tool output passes the C-14 ``OutputMediator`` before it is released
+(``SentinelConfig.output_mode`` and the ``max_output_*`` bounds).
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -28,15 +29,27 @@ from typing import Any
 
 from pydantic import BaseModel, SecretStr
 
+from sentinel.approval import ApprovalRequest, ApprovalResponse
 from sentinel.audit import EVENT_TYPES
 from sentinel.config import SentinelConfig
-from sentinel.exceptions import AuditIntegrityError, InvalidRequestError
+from sentinel.delegation import DelegationToken
+from sentinel.exceptions import (
+    AuditIntegrityError,
+    ConfigurationError,
+    InvalidRequestError,
+)
 from sentinel.models import Decision, Execution, PipelineResult, ToolGrant
-from sentinel.pipeline import build_pipeline
-from sentinel.policy import SecurityPolicy
-from sentinel.proxy import pass_through_filter
+from sentinel.output import OutputMediator
+from sentinel.pipeline import Pipeline, build_pipeline
+from sentinel.policy import PolicyRule, SecurityPolicy
 from sentinel.registry import _MISSING, ToolRegistry
 from sentinel.store import SCHEMA_VERSION, AuditRow
+from sentinel.tenancy import (
+    SINGLE_TENANT,
+    TenantContext,
+    TenantContextError,
+    tenant_audit_path,
+)
 
 __all__ = ["MAX_AUDIT_EVENTS", "AuditEvent", "SentinelClient"]
 
@@ -152,19 +165,103 @@ class SentinelClient:
         Args:
             policy: the policy every request is evaluated against.
             config: settings (audit path, credential requirement, guard
-                limits); ``SentinelConfig()`` defaults if omitted.
+                limits, output mediation); ``SentinelConfig()`` if omitted.
 
         Raises:
             ConfigurationError: invalid policy, configuration or audit store.
         """
         if config is None:
             config = SentinelConfig()
-        self._pipeline = build_pipeline(
-            config,
-            registry=ToolRegistry(),
-            policy=policy,
-            output_filter=pass_through_filter,
-        )
+        if type(config) is not SentinelConfig:
+            raise ConfigurationError("config must be a SentinelConfig")
+        self._pipeline = _tenant_pipeline(config, policy, SINGLE_TENANT)
+        # M-11: the baseline for tenant views; their pipelines (by tenant id).
+        self._config = config
+        self._baseline = policy
+        self._tenants: dict[str, TenantClient] = {}
+        self._tenants_lock = threading.Lock()
+
+    # ----------------------------------------------------- tenants (M-11)
+
+    @property
+    def tenant(self) -> TenantContext:
+        """The tenant this client acts for (``"default"`` for a plain client)."""
+        return self._pipeline.tenant
+
+    def for_tenant(
+        self,
+        context: TenantContext,
+        *,
+        rules: Iterable[Mapping[str, Any] | PolicyRule] | None = None,
+    ) -> SentinelClient:
+        """An immutable client view bound to one tenant (trusted code only).
+
+        Each tenant has its own agents, tools, sessions, budgets, guards,
+        approvals, approvers, delegations, shadow policy and audit store (a
+        separate file beside ``audit_db_path``; contract C). Its policy is
+        this client's policy (the baseline) plus ``rules``: tighten-only
+        rules that can neither remove nor override a baseline rule (their ids
+        must differ). The first call for a tenant fixes its rules; a later
+        call must pass the same rules or none. The default tenant is this
+        client itself and takes no extra rules.
+
+        Raises:
+            TenantContextError: ``context`` is not a ``TenantContext``.
+            ConfigurationError: different rules for an existing tenant, a
+                rule id that repeats a baseline id, invalid rules, too many
+                tenants, or an audit store that cannot be opened.
+        """
+        if type(context) is not TenantContext:
+            raise TenantContextError("a TenantContext is required")
+        extra = () if rules is None else tuple(rules)
+        if context == SINGLE_TENANT:
+            if extra:
+                raise ConfigurationError("the default tenant uses the baseline policy")
+            return self
+        try:
+            tenant_rules = SecurityPolicy(version="tenant", rules=extra).rules
+        except ConfigurationError:
+            raise ConfigurationError("invalid tenant rules") from None
+        with self._tenants_lock:
+            view = self._tenants.get(context.tenant_id)
+            if view is not None:
+                if rules is not None and tenant_rules != view._tenant_rules:
+                    raise ConfigurationError("a tenant's rules are fixed when created")
+                return view
+            if len(self._tenants) >= MAX_TENANTS:
+                raise ConfigurationError("too many tenants")
+            baseline = self._baseline
+            if {r.id for r in baseline.rules} & {r.id for r in tenant_rules}:
+                raise ConfigurationError(
+                    "tenant rule ids must differ from the baseline"
+                )
+            policy = SecurityPolicy(
+                version=f"{baseline.version}+{context.tenant_id}",
+                deny_at_severity=baseline.deny_at_severity,
+                require_approval_for_destructive=(
+                    baseline.require_approval_for_destructive
+                ),
+                rules=(*baseline.rules, *tenant_rules),
+            )
+            config = self._config.model_copy(
+                update={
+                    "audit_db_path": tenant_audit_path(
+                        self._config.audit_db_path, context
+                    ),
+                    "audit_checkpoint_path": (
+                        None
+                        if self._config.audit_checkpoint_path is None
+                        else tenant_audit_path(
+                            self._config.audit_checkpoint_path, context
+                        )
+                    ),
+                }
+            )
+            view = TenantClient._create(
+                _tenant_pipeline(config, policy, context), context, tenant_rules
+            )
+            self._tenants[context.tenant_id] = view
+            return view
 
     def register_tool(
         self,
@@ -175,6 +272,13 @@ class SentinelClient:
         path_args: tuple[str, ...] = (),
         sync_fn: Callable[..., Any] | None = None,
         async_fn: Callable[..., Any] | None = None,
+        effect: str | Callable[[dict[str, Any]], str] | None = None,
+        output_trust: str | None = None,
+        sensitive_output: bool = False,
+        timeout_seconds: float | None = None,
+        call_limit: int | None = None,
+        limit_group: str | None = None,
+        description: str | None = None,
     ) -> None:
         """Register a tool once (C-05). It is never called here.
 
@@ -187,6 +291,22 @@ class SentinelClient:
             path_args: names of top-level ``str`` fields holding paths.
             sync_fn: the sync entry point.
             async_fn: the async entry point (used by framework adapters).
+            effect: the tool's data effect for information-flow control:
+                ``"external"`` (data can leave: email, HTTP, upload, chat,
+                payment), ``"internal"``, ``"none"``, or a callable that
+                returns one of these from a copy of the call's arguments.
+                Undeclared tools count as external in a labelled session.
+            output_trust: ``"trusted"`` or ``"untrusted"`` (for example web
+                pages, inbound email, third-party APIs); ``None`` is unknown.
+            sensitive_output: the output may contain confidential data.
+            timeout_seconds: time limit per call (M-6); default
+                ``SentinelConfig.default_tool_timeout_seconds``. A sync tool
+                cannot be stopped: a late result is withheld instead.
+            call_limit: at most this many calls per session (M-6), shared by
+                all tools of ``limit_group``.
+            limit_group: the group sharing ``call_limit`` (default: the name).
+            description: the model-facing description, pinned in the tool's
+                definition snapshot (M-8); inspected (advisory only).
 
         Raises:
             RegistrationError: invalid or duplicate registration.
@@ -199,7 +319,32 @@ class SentinelClient:
             path_args=path_args,
             sync_fn=sync_fn,
             async_fn=async_fn,
+            effect=effect,
+            output_trust=output_trust,
+            sensitive_output=sensitive_output,
+            timeout_seconds=timeout_seconds,
+            call_limit=call_limit,
+            limit_group=limit_group,
+            description=description,
         )
+
+    def tool_definition(self, name: str) -> dict[str, Any] | None:
+        """Safe summary of a tool's pinned definition (M-8), or ``None``.
+
+        Digests, the schema dialect, the integrity limitations and the
+        advisory findings (codes only; they never allow or deny anything).
+        The definition's text is never returned or recorded.
+        """
+        tool = self._pipeline.registry.lookup(name)
+        if tool is None or tool.definition is None:
+            return None
+        summary = tool.definition.summary()
+        summary["findings"] = list(self._pipeline.registry.findings(name))
+        summary["lookalikes"] = list(self._pipeline.registry.lookalikes(name))
+        summary["intact"] = (
+            tool.definition.belongs_to(tool) and tool.definition.verify() is None
+        )
+        return summary
 
     def register_agent(
         self,
@@ -231,7 +376,199 @@ class SentinelClient:
             grants=grants,
         )
 
-    def evaluate_request(self, raw: Mapping[str, Any]) -> PipelineResult:
+    def end_session(self, agent_id: str, session_id: str) -> bool:
+        """Forget a session's information-flow labels (M-4).
+
+        Call it from trusted application code when a conversation ends, so the
+        session's ``session_id`` can never again carry its labels. Returns
+        whether the session had labels.
+
+        Raises:
+            TypeError: ``agent_id`` or ``session_id`` is not a ``str``.
+        """
+        return self._pipeline.end_session(agent_id, session_id)
+
+    # ------------------------------------------------------- approvals (M-5)
+
+    def register_approver(
+        self,
+        approver_id: str,
+        *,
+        secret: SecretStr,
+        reasons: Iterable[str] | None = None,
+        tools: Iterable[str] | None = None,
+    ) -> None:
+        """Register a trusted approver; approval tickets open from then on.
+
+        Args:
+            approver_id: the approver's identity; never an agent's id.
+            secret: at least 32 characters; responses are HMAC-signed with
+                it. Keep it in the approval service, never in agent or tool
+                code: whoever holds it can approve.
+            reasons: the approval reasons this approver may decide (for
+                example ``{"DESTRUCTIVE_TOOL"}``); ``None`` for all.
+            tools: the tools this approver may decide; ``None`` for all.
+
+        Raises:
+            ConfigurationError: an invalid or duplicate approver, or an id that
+                is a registered agent's.
+        """
+        if self._pipeline.identity._is_registered(approver_id):
+            raise ConfigurationError("an approver cannot be a registered agent")
+        try:
+            self._pipeline.approvals.register_approver(
+                approver_id, secret, reasons=reasons, tools=tools
+            )
+        except ValueError:
+            raise ConfigurationError("invalid approver") from None
+
+    def set_shadow_policy(self, policy: SecurityPolicy | None) -> None:
+        """Evaluate a candidate policy alongside the enforced one (M-9).
+
+        Shadow mode: every policy decision is also made with ``policy`` and
+        recorded in the DECISION audit event's ``shadow`` detail (its
+        decision, reason, rule id and whether it agrees). It never changes
+        what happens, and a candidate that fails to evaluate is recorded as
+        ``{"error": true}``. ``None`` stops shadow evaluation.
+
+        Raises:
+            ConfigurationError: ``policy`` is not a ``SecurityPolicy``.
+        """
+        self._pipeline.set_shadow_policy(policy)
+
+    def set_approval_handler(
+        self, handler: Callable[[ApprovalRequest], ApprovalResponse | None] | None
+    ) -> None:
+        """Ask ``handler`` about each new approval ticket, during the call.
+
+        The handler returns a signed ``ApprovalResponse`` (decided now: an
+        approved action then runs in the same call) or ``None`` (decided
+        later with ``submit_approval``). A handler that raises leaves the
+        ticket pending; nothing runs.
+        """
+        self._pipeline.set_approval_handler(handler)
+
+    def pending_approvals(
+        self, agent_id: str | None = None, session_id: str | None = None
+    ) -> tuple[ApprovalRequest, ...]:
+        """Approval requests waiting for a decision, oldest first."""
+        return self._pipeline.pending_approvals(agent_id, session_id)
+
+    def submit_approval(self, response: ApprovalResponse) -> str:
+        """Apply an approver's signed decision; return the ticket's new state.
+
+        Raises:
+            ApprovalError: forged, unknown, mismatched, unauthorised, stale or
+                already decided (``cause`` says which); nothing changes.
+        """
+        return self._pipeline.submit_approval(response)
+
+    def redeem_approval(self, ticket_id: str) -> PipelineResult:
+        """Run an approved ticket's exact action once, after rechecking it.
+
+        Identity, grants, paths, findings, the session's labels, the policy
+        and the tool's definition are evaluated again; any change since the
+        request invalidates the ticket instead. The ticket is consumed before
+        the tool runs, so an interrupted run never leaves it reusable.
+
+        Raises:
+            ApprovalError: the ticket is unknown or not approved.
+        """
+        return self._pipeline.redeem(ticket_id)
+
+    def revoke_approval(self, ticket_id: str) -> bool:
+        """Revoke a pending or approved ticket; True if it was live."""
+        return self._pipeline.revoke_approval(ticket_id)
+
+    def approval_state(self, ticket_id: str) -> str | None:
+        """A ticket's state (``pending``, ``approved``, ... ``consumed``)."""
+        return self._pipeline.approval_state(ticket_id)
+
+    # ------------------------------------------------------ delegation (M-7)
+
+    def delegate(
+        self,
+        issuer_agent_id: str,
+        *,
+        child_agent_id: str,
+        session_id: str,
+        tools: Iterable[str],
+        effects: Iterable[str] | None = None,
+        max_calls: int | None = None,
+        max_external_calls: int | None = None,
+        ttl_seconds: float | None = None,
+        max_depth: int | None = None,
+        parent: DelegationToken | None = None,
+        issuer_auth_token: str | SecretStr | None = None,
+    ) -> DelegationToken:
+        """Let a child agent act for the issuer, with less authority, in one session.
+
+        Trusted orchestration code only: keep the token away from the model
+        and pass it with the child's requests (``evaluate_request(...,
+        delegation=token)`` or ``wrap_tools(..., delegation=token)``).
+
+        Args:
+            issuer_agent_id: the registered agent delegating; it must
+                authenticate (``issuer_auth_token``) and, for a nested
+                delegation, hold ``parent``.
+            child_agent_id: a registered agent that will act under the token.
+            session_id: the issuer's session; the child shares its labels and
+                budgets.
+            tools: the tools delegated; a subset of the issuer's.
+            effects: the effects allowed (``"none"``, ``"internal"``,
+                ``"external"``); default: the issuer's.
+            max_calls: this capability's call budget; default and maximum:
+                the issuer's.
+            max_external_calls: its budget of calls with an external effect;
+                default and maximum: the issuer's.
+            ttl_seconds: lifetime; never beyond the issuer's.
+            max_depth: the longest chain allowed below the root; never more
+                than the issuer's.
+            parent: the issuer's own token, for a nested delegation.
+            issuer_auth_token: the issuer's credential.
+
+        Raises:
+            DelegationError: the request is not an attenuation of the
+                issuer's authority, or a bound is reached (``cause`` says why).
+        """
+        if isinstance(issuer_auth_token, str):
+            issuer_auth_token = SecretStr(issuer_auth_token)
+        return self._pipeline.delegate(
+            issuer_agent_id,
+            child=child_agent_id,
+            session_id=session_id,
+            tools=tools,
+            effects=effects,
+            max_calls=max_calls,
+            max_external_calls=max_external_calls,
+            ttl_seconds=ttl_seconds,
+            max_depth=max_depth,
+            parent=parent,
+            issuer_auth_token=issuer_auth_token,
+        )
+
+    def revoke_delegation(self, token: DelegationToken) -> int:
+        """Revoke a capability and everything delegated from it; the count."""
+        return self._pipeline.revoke_delegation(token)
+
+    def revoke_delegations_issued_by(
+        self, agent_id: str, *, block_new: bool = False
+    ) -> int:
+        """Revoke every capability ``agent_id`` issued; optionally refuse new ones.
+
+        The agent's own registration and grants are unchanged (I-7).
+        """
+        return self._pipeline.revoke_delegations_issued_by(
+            agent_id, block_new=block_new
+        )
+
+    def delegation_status(self, token: DelegationToken) -> dict[str, Any] | None:
+        """Safe status of a live capability, or ``None`` (no key material)."""
+        return self._pipeline.delegations.status(token)
+
+    def evaluate_request(
+        self, raw: Mapping[str, Any], *, delegation: DelegationToken | None = None
+    ) -> PipelineResult:
         """Evaluate one tool call and, if allowed, execute it.
 
         ``raw`` is built by trusted application code: ``agent_id`` and
@@ -245,7 +582,9 @@ class SentinelClient:
         """
         if not isinstance(raw, Mapping):
             raise TypeError("raw must be a mapping")
-        return self._pipeline.evaluate(raw)
+        if delegation is not None and type(delegation) is not DelegationToken:
+            raise TypeError("delegation must be a DelegationToken or None")
+        return self._pipeline.evaluate(raw, _delegation=delegation)
 
     def audit_events(
         self, request_id: str | None = None, limit: int = 100
@@ -274,11 +613,15 @@ class SentinelClient:
         return tuple(_event(row) for row in rows)
 
     def close(self) -> None:
-        """Close the audit store. Idempotent.
+        """Close the audit store, and every tenant view's. Idempotent.
 
         Afterwards ``evaluate_request`` returns ``AUDIT_UNAVAILABLE`` results
         (nothing runs) and ``audit_events`` raises ``AuditUnavailableError``.
         """
+        with self._tenants_lock:
+            views = list(self._tenants.values())
+        for view in views:
+            view._pipeline.close()
         self._pipeline.close()
 
     def __enter__(self) -> SentinelClient:
@@ -293,3 +636,82 @@ class SentinelClient:
     ) -> None:
         """Close the client."""
         self.close()
+
+
+#: M-11: how many tenant views one client may hold (trusted code creates them).
+MAX_TENANTS = 10_000
+
+
+def _tenant_pipeline(
+    config: SentinelConfig, policy: SecurityPolicy, tenant: TenantContext
+) -> Pipeline:
+    return build_pipeline(
+        config,
+        registry=ToolRegistry(),
+        policy=policy,
+        output_filter=OutputMediator(
+            config.output_mode,
+            max_chars=config.max_output_chars,
+            max_depth=config.max_output_depth,
+            max_nodes=config.max_output_nodes,
+        ),
+        tenant=tenant,
+    )
+
+
+class TenantClient(SentinelClient):
+    """One tenant's view of a ``SentinelClient`` (from ``for_tenant``).
+
+    It has the client's methods, over that tenant's state only. The binding is
+    fixed: attributes cannot be reassigned, ``for_tenant`` with another
+    tenant raises, and nothing a request, tool argument or model output
+    contains can select a tenant. The parent client owns the view's audit
+    store: closing the parent closes it, and ``close()`` on the view is a
+    no-op.
+    """
+
+    _pipeline: Pipeline
+    _tenant_rules: tuple[PolicyRule, ...]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
+        raise TypeError("use SentinelClient.for_tenant to get a tenant view")
+
+    @classmethod
+    def _create(
+        cls, pipeline: Pipeline, context: TenantContext, rules: tuple[PolicyRule, ...]
+    ) -> TenantClient:
+        view = object.__new__(cls)
+        object.__setattr__(view, "_pipeline", pipeline)
+        object.__setattr__(view, "_tenant_rules", rules)
+        object.__setattr__(view, "_frozen", True)
+        return view
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Refuse every assignment: the tenant binding is immutable."""
+        raise AttributeError("a tenant view is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        """Refuse every deletion."""
+        raise AttributeError("a tenant view is immutable")
+
+    def for_tenant(
+        self,
+        context: TenantContext,
+        *,
+        rules: Iterable[Mapping[str, Any] | PolicyRule] | None = None,
+    ) -> SentinelClient:
+        """This view for its own tenant; any other tenant is refused."""
+        if type(context) is not TenantContext:
+            raise TenantContextError("a TenantContext is required")
+        if context != self._pipeline.tenant:
+            raise TenantContextError("a tenant view cannot be rebound")
+        if (
+            rules is not None
+            and tuple(SecurityPolicy(version="tenant", rules=tuple(rules)).rules)
+            != self._tenant_rules
+        ):
+            raise ConfigurationError("a tenant's rules are fixed when created")
+        return self
+
+    def close(self) -> None:
+        """No-op: the parent client owns and closes this view's store."""

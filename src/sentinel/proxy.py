@@ -63,15 +63,20 @@ from sentinel.models import (
     DUPLICATE_TOOL_CALL,
     GUARD_CAPACITY_EXHAUSTED,
     INTERNAL_ERROR,
+    INVALID_DELEGATION,
+    OUTPUT_BLOCKED,
     OUTPUT_FILTER_FAILED,
     RESTRICTED_PATH,
+    TOOL_DEFINITION_CHANGED,
     TOOL_FAILED,
+    TOOL_TIMEOUT,
     Decision,
     Execution,
     SecurityContext,
     SecurityDecision,
     SecurityRequest,
 )
+from sentinel.output import Mediated, OutputBlocked
 from sentinel.paths import reverify
 from sentinel.registry import RegisteredTool, ToolRegistry
 
@@ -335,6 +340,8 @@ class ProxyOutcome:
     output_released: bool = False
     output: Any = field(default=None, repr=False)
     diagnostics: Diagnostics | None = None
+    #: The output filter's audit detail (counts and fixed names only, C-14).
+    detail: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         """Keep output only on a clean, successful, released run."""
@@ -373,6 +380,8 @@ class ProxyRun:
         output_filter: Callable[[Any], Any] = pass_through_filter,
         guard: ToolCallGuard | None = None,
         guard_key: tuple[str, str, str] | None = None,
+        timeout: float | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         """Create a run; only ``ExecutionProxy.claim`` does this."""
         self._tool = tool
@@ -385,6 +394,19 @@ class ProxyRun:
         self._lock = threading.Lock()
         self.outcome = outcome
         self.state = "refused" if outcome is not None else "claimed"
+        #: M-6: the per-call time limit, and a callback run once when the run
+        #: ends (``on_end(may_have_run)``), never earlier: a sync tool when it
+        #: returns, an async tool when its coroutine has unwound.
+        self.timeout = timeout
+        self._clock = clock
+        self.on_end: Callable[[bool], None] | None = None
+        #: M-7: checked immediately before entry; False refuses the run
+        #: (``INVALID_DELEGATION``, not started). Never raises into the run.
+        self.precheck: Callable[[], bool] | None = None
+        #: M-8: the definition snapshot still matches (pins and, for a strict
+        #: MCP binding, a re-listing); False refuses with
+        #: ``TOOL_DEFINITION_CHANGED``. Checked first, immediately before entry.
+        self.integrity_check: Callable[[], bool] | None = None
 
     def _start(self, mode: str) -> tuple[RegisteredTool, AuthorizedAction]:
         """Move from ``claimed`` to ``executing`` exactly once."""
@@ -444,13 +466,30 @@ class ProxyRun:
         self.outcome = outcome
         return outcome
 
+    def _ended(self) -> None:
+        callback, self.on_end = self.on_end, None
+        if callback is None:
+            return
+        try:
+            callback(self.state != "not_started")
+        except Exception:  # noqa: BLE001, S110
+            # Accounting never changes what is reported about the execution;
+            # a failed release leaves capacity held (the safe direction).
+            pass
+
     def _retire(self) -> None:
-        if self._guard is not None and self._guard_key is not None:
-            self._guard.retire(self._guard_key)
+        try:
+            if self._guard is not None and self._guard_key is not None:
+                self._guard.retire(self._guard_key)
+        finally:
+            self._ended()
 
     def _retire_deferred(self) -> None:
-        if self._guard is not None and self._guard_key is not None:
-            self._guard.retire_deferred(self._guard_key)
+        try:
+            if self._guard is not None and self._guard_key is not None:
+                self._guard.retire_deferred(self._guard_key)
+        finally:
+            self._ended()  # the callback never blocks (M-6)
 
     def _paths_unchanged(self, tool: RegisteredTool, action: AuthorizedAction) -> bool:
         """Re-resolve every registered path argument (C2.7)."""
@@ -481,6 +520,17 @@ class ProxyRun:
                 if inspect.iscoroutine(filtered):
                     filtered.close()
                 raise TypeError("output filter returned an awaitable")
+        except OutputBlocked as blocked:
+            # A mediation decision, not a failure (C-14): withheld, and the
+            # execution state stays truthful.
+            return self._finish(
+                "completed",
+                ProxyOutcome(
+                    error_code=OUTPUT_BLOCKED,
+                    execution=Execution.SUCCEEDED,
+                    detail={"mediation": "blocked", "cause": blocked.cause},
+                ),
+            )
         except Exception as exc:
             return self._finish(
                 "completed",
@@ -490,6 +540,11 @@ class ProxyRun:
                     diagnostics=_diagnostics(exc, "output_filter"),
                 ),
             )
+        detail = None
+        # Only a ``Mediated`` the filter made is unwrapped: a tool cannot
+        # supply its own audit detail by returning one (pass-through filter).
+        if type(filtered) is Mediated and filtered is not result:
+            detail, filtered = dict(filtered.detail), filtered.value
         return self._finish(
             "completed",
             ProxyOutcome(
@@ -497,8 +552,47 @@ class ProxyRun:
                 execution=Execution.SUCCEEDED,
                 output_released=True,
                 output=filtered,
+                detail=detail,
             ),
         )
+
+    def _timed_out(self, execution: Execution) -> ProxyOutcome:
+        """The call overran its time limit: never released (M-6)."""
+        return self._finish(
+            "completed" if execution is Execution.SUCCEEDED else "failed",
+            ProxyOutcome(
+                error_code=TOOL_TIMEOUT,
+                execution=execution,
+                detail={"limit_seconds": self.timeout},
+            ),
+        )
+
+    def _now(self) -> float:
+        # Read only when a time limit applies (the clock is injected).
+        if self.timeout is None or self._clock is None:
+            return 0.0
+        return self._clock()
+
+    def _definition_changed(self) -> bool:
+        check = self.integrity_check
+        if check is None:
+            return False
+        try:
+            return not check()
+        except Exception:  # noqa: BLE001 - an unverifiable definition changed
+            return True
+
+    def _authority_lost(self) -> bool:
+        check = self.precheck
+        if check is None:
+            return False
+        try:
+            return not check()
+        except Exception:  # noqa: BLE001 - an unverifiable authority is lost
+            return True
+
+    def _late(self, started: float) -> bool:
+        return self.timeout is not None and self._now() - started > self.timeout
 
     def _tool_failed(self, exc: Exception) -> ProxyOutcome:
         return self._finish(
@@ -516,13 +610,25 @@ class ProxyRun:
         try:
             if not self._paths_unchanged(tool, action):
                 return self._finish("not_started", _refused(RESTRICTED_PATH))
+            if self._definition_changed():
+                return self._finish("not_started", _refused(TOOL_DEFINITION_CHANGED))
+            if self._authority_lost():
+                return self._finish("not_started", _refused(INVALID_DELEGATION))
             fn = tool.sync_fn
             arguments = action.arguments  # a fresh copy (C1.4 rule 3)
             self.state = "entered"
+            started = self._now()
             try:
                 result = fn(**arguments)
             except Exception as exc:
+                if self._late(started):
+                    return self._timed_out(Execution.FAILED)
                 return self._tool_failed(exc)
+            if self._late(started):
+                # A sync tool cannot be stopped; its late result is withheld.
+                if inspect.iscoroutine(result):
+                    result.close()
+                return self._timed_out(Execution.SUCCEEDED)
             return self._after_return(result)
         except BaseException:
             self._interrupted()
@@ -545,13 +651,24 @@ class ProxyRun:
             # rule 6; I-30), immediately before the tool is entered.
             if not await asyncio.to_thread(self._paths_unchanged, tool, action):
                 return self._finish("not_started", _refused(RESTRICTED_PATH))
+            if self._definition_changed():
+                return self._finish("not_started", _refused(TOOL_DEFINITION_CHANGED))
+            if self._authority_lost():
+                return self._finish("not_started", _refused(INVALID_DELEGATION))
             fn = tool.async_fn
             arguments = action.arguments  # a fresh copy (C1.4 rule 3)
             self.state = "entered"
+            deadline = asyncio.timeout(self.timeout)
             try:
-                result = await fn(**arguments)
+                async with deadline:
+                    result = await fn(**arguments)
             except Exception as exc:
+                if deadline.expired():
+                    # Cancelled at the deadline: it may have had effects.
+                    return self._timed_out(Execution.FAILED)
                 return self._tool_failed(exc)
+            if deadline.expired():
+                return self._timed_out(Execution.SUCCEEDED)  # it ignored the cancel
             return self._after_return(result)
         except BaseException:
             self._interrupted()
@@ -607,6 +724,8 @@ class ExecutionProxy:
         *,
         output_filter: Callable[[Any], Any],
         guard: ToolCallGuard | None = None,
+        default_timeout: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Create a proxy.
 
@@ -617,6 +736,9 @@ class ExecutionProxy:
                 pass ``pass_through_filter`` explicitly.
             guard: the ``tool_call_id`` guard; a default-configured one if
                 omitted.
+            default_timeout: the per-call time limit (seconds) for tools that
+                declare none (M-6); ``None`` for no limit.
+            clock: the monotonic clock sync time limits are measured with.
 
         Raises:
             ConfigurationError: an argument has the wrong type.
@@ -632,6 +754,8 @@ class ExecutionProxy:
         self._registry = registry
         self._filter = output_filter
         self._guard = guard
+        self._default_timeout = default_timeout
+        self._clock = clock
         self._claimed: set[str] = set()
         self._lock = threading.Lock()
 
@@ -708,4 +832,10 @@ class ExecutionProxy:
             output_filter=self._filter,
             guard=self._guard,
             guard_key=key,
+            timeout=(
+                tool.spec.timeout_seconds
+                if tool.spec.timeout_seconds is not None
+                else self._default_timeout
+            ),
+            clock=self._clock,
         )

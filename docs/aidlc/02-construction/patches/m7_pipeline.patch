@@ -1,0 +1,657 @@
+--- a/src/sentinel/pipeline.py
++++ b/src/sentinel/pipeline.py
+@@ -94,6 +94,12 @@
+ )
+ from sentinel.bounds import BOUND_NAMES, RequestBoundsError
+ from sentinel.config import SentinelConfig
++from sentinel.delegation import (
++    DelegationError,
++    DelegationStore,
++    DelegationToken,
++    Verified,
++)
+ from sentinel.detector import HeuristicDetector, NullDetector
+ from sentinel.exceptions import (
+     AuditUnavailableError,
+@@ -105,19 +111,28 @@
+ from sentinel.identity import IdentityStore
+ from sentinel.models import (
+     AUDIT_UNAVAILABLE,
++    BUDGET_EXCEEDED,
+     INTERNAL_ERROR,
+     INVALID_REQUEST,
+     OUTPUT_BLOCKED,
+     OUTPUT_FILTER_FAILED,
+     TOOL_FAILED,
+     TOOL_TIMEOUT,
++    CapabilityEnvelope,
+     Decision,
+     Execution,
+     PipelineResult,
++    SecurityContext,
++    SecurityRequest,
+     ToolSpec,
+ )
+ from sentinel.output import OutputMediator
+-from sentinel.policy import PolicyEngine, ResourceInput, SecurityPolicy
++from sentinel.policy import (
++    DelegationInput,
++    PolicyEngine,
++    ResourceInput,
++    SecurityPolicy,
++)
+ from sentinel.proxy import (
+     ExecutionProxy,
+     ProxyOutcome,
+@@ -129,7 +144,7 @@
+     _task_owner,
+ )
+ from sentinel.registry import ToolRegistry
+-from sentinel.resources import Limits, Refusal, Reservation, ResourceGovernor
++from sentinel.resources import Limits, Refusal, ResourceGovernor
+ from sentinel.store import AuditStore
+ 
+ __all__ = ["Pipeline", "build_pipeline"]
+@@ -182,9 +197,15 @@
+     redeem: str | None = None
+     #: M-6: the call's resource reservation; ``attached`` once the proxy run
+     #: owns its release. ``resource_detail``: why a reservation failed.
+-    reservation: Reservation | None = None
++    reservation: Any = None
+     attached: bool = False
+     resource_detail: dict[str, Any] | None = None
++    #: M-7: the delegation token presented, its verified chain, the outcome
++    #: of verification, and the policy's effect-permission input.
++    delegation: Any = None
++    verified: Verified | None = None
++    delegation_state: str | None = None
++    delegation_input: DelegationInput | None = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -352,8 +373,45 @@
+         and task is not None
+         and task.cancelling() == 0
+     )
++
++
++class _Chained:
++    """A resource reservation plus the delegation chain's charge (M-7).
++
++    ``release`` runs once; a call that certainly never started is refunded
++    in both places, and nothing is refunded once it may have started.
++    """
++
++    def __init__(
++        self,
++        reservation: Any,
++        store: DelegationStore,
++        ids: tuple[str, ...],
++        external: bool,
++    ) -> None:
++        self._reservation = reservation
++        self._store = store
++        self._ids = ids
++        self._external = external
++        self._once = threading.Lock()
++
++    def release(self, *, may_have_run: bool) -> None:
++        if not self._once.acquire(blocking=False):
++            return
++        self._reservation.release(may_have_run=may_have_run)
++        if not may_have_run:
++            self._store.refund(self._ids, external=self._external)
+ 
+ 
++@dataclass(frozen=True)
++class _CapRef:
++    """What a delegation audit event needs (no key material)."""
++
++    capability_id: str
++    holder: str
++    session_id: str
++
++
+ class Pipeline:
+     """Runs requests through every Sentinel stage, in the C4.3 order."""
+ 
+@@ -372,6 +430,7 @@
+         flow_mode: str = "off",
+         approvals: ApprovalStore | None = None,
+         resources: ResourceGovernor | None = None,
++        delegations: DelegationStore | None = None,
+     ) -> None:
+         """Create a pipeline from long-lived components (one per process).
+ 
+@@ -423,6 +482,11 @@
+         self._resources = (
+             resources if resources is not None else ResourceGovernor(Limits())
+         )
++        if delegations is not None and type(delegations) is not DelegationStore:
++            raise ConfigurationError("delegations must be a DelegationStore")
++        self._delegations = (
++            delegations if delegations is not None else DelegationStore()
++        )
+         self._definitions: dict[str, tuple[ToolSpec, str]] = {}
+ 
+     @property
+@@ -452,6 +516,8 @@
+             if self._approvals.end(ticket, "revoked"):
+                 self._ticket_event(ticket, "APPROVAL_INVALIDATED", "session_ended")
+         self._resources.end_session((agent_id, session_id))
++        for cap in self._delegations.end_session(agent_id, session_id):
++            self._delegation_event(cap, "DELEGATION_REVOKED", "session_ended")
+         if self._sessions is None:
+             return False
+         return self._sessions.end((agent_id, session_id))
+@@ -479,18 +545,227 @@
+             flow_input.effect if flow_input is not None else self._effect_of(validated)
+         )
+         spec = validated.spec
++        external = effect in ("external", "unknown")
+         reserved = self._resources.reserve(
+-            (validated.request.agent_id, validated.request.session_id),
+-            external=effect in ("external", "unknown"),
++            self._context_key(flow, validated.request),
++            external=external,
+             group=spec.limit_group if spec.call_limit is not None else None,
+             group_limit=spec.call_limit,
+         )
+         if isinstance(reserved, Refusal):
+             flow.resource_detail = reserved.detail()
+             return reserved
++        if flow.verified is not None:
++            # Every capability of the chain spends its own budget too (M-7).
++            ids = flow.verified.ids
++            problem = self._delegations.charge(ids, external=external)
++            if problem in ("delegated_calls", "delegated_external_calls"):
++                reserved.release(may_have_run=False)
++                leaf = flow.verified.leaf
++                limit = (
++                    leaf.max_calls
++                    if problem == "delegated_calls"
++                    else leaf.max_external
++                )
++                refusal = Refusal(BUDGET_EXCEEDED, problem, "delegation", limit)
++                flow.resource_detail = refusal.detail()
++                return refusal
++            if problem is None:
++                reserved = _Chained(reserved, self._delegations, ids, external)
++            # "revoked": nothing charged; the pre-entry check refuses the run.
+         flow.reservation = reserved
+         return None
++
++    def _context_key(self, flow: _Flow, request: Any) -> tuple[str, str]:
++        """Whose session context and budgets apply: the root's when delegated."""
++        if flow.verified is not None:
++            return (flow.verified.leaf.root, request.session_id)
++        return (request.agent_id, request.session_id)
+ 
++    def _delegated_context(
++        self, flow: _Flow, request: Any, context: SecurityContext
++    ) -> SecurityContext:
++        """The child's context under its capability (M-7), or unauthorized.
++
++        The envelope is the root agent's grants for exactly the capability's
++        tools (paths inherited); the child's own registered grants play no part.
++        """
++        refused = SecurityContext(agent_id=request.agent_id, authorized=False)
++        verified = self._delegations.verify(
++            flow.delegation, request.agent_id, request.session_id
++        )
++        if isinstance(verified, str):
++            flow.delegation_state = verified
++            return refused
++        if not context.authorized:
++            flow.delegation_state = "holder_unauthenticated"
++            return refused
++        root = self._identity._agents.get(verified.leaf.root)
++        if root is None or root.disabled or root.envelope is None:
++            flow.delegation_state = "root_unavailable"
++            return refused
++        grants = tuple(g for g in root.envelope.grants if g.tool in verified.leaf.tools)
++        flow.verified = verified
++        flow.delegation_state = "valid"
++        return SecurityContext(
++            agent_id=request.agent_id,
++            user_id=context.user_id,
++            authorized=True,
++            envelope=CapabilityEnvelope(agent_id=request.agent_id, grants=grants),
++        )
++
++    def _delegation_input(
++        self, flow: _Flow, validated: ValidatedRequest, flow_input: FlowInput | None
++    ) -> DelegationInput | None:
++        if flow.verified is None:
++            return None
++        effect = (
++            flow_input.effect if flow_input is not None else self._effect_of(validated)
++        )
++        allowed = flow.verified.leaf.effects
++        # An undeclared effect counts as external (conservative).
++        permitted = ("external" if effect == "unknown" else effect) in allowed
++        return DelegationInput(effect_permitted=permitted)
++
++    # ------------------------------------------------------- delegation (M-7)
++
++    @property
++    def delegations(self) -> DelegationStore:
++        """The delegation store (capabilities and revocation)."""
++        return self._delegations
++
++    def _delegation_event(
++        self, cap: Any, event: str, reason: str, detail: dict[str, Any] | None = None
++    ) -> bool:
++        try:
++            self._audit.record(
++                event,
++                request_id=cap.capability_id,
++                agent_id=self._agent_column(cap.holder),
++                session_id=cap.session_id,
++                reason=reason,
++                detail=detail,
++            )
++        except AuditUnavailableError:
++            return False
++        return True
++
++    def _authenticated(self, agent_id: str, auth_token: Any) -> SecurityContext:
++        """Authenticate an agent outside a tool call (for delegation)."""
++        request = SecurityRequest(
++            request_id="delegation",
++            received_at=self._clock(),
++            agent_id=agent_id,
++            session_id="delegation",
++            tool="delegation",
++            arguments={},
++            auth_token=auth_token,
++        )
++        return self._identity.authenticate(request)
++
++    def delegate(
++        self,
++        issuer: str,
++        *,
++        child: str,
++        session_id: str,
++        tools: Any,
++        effects: Any = None,
++        max_calls: int | None = None,
++        max_external_calls: int | None = None,
++        ttl_seconds: float | None = None,
++        max_depth: int | None = None,
++        parent: DelegationToken | None = None,
++        issuer_auth_token: Any = None,
++    ) -> DelegationToken:
++        """Create an attenuated capability (trusted orchestration code)."""
++        for value in (issuer, child, session_id):
++            if type(value) is not str or identity_problem(value) is not None:
++                raise DelegationError("malformed")
++        context = self._authenticated(issuer, issuer_auth_token)
++        root_tools = None
++        if parent is None and context.authorized and context.envelope is not None:
++            root_tools = frozenset(g.tool for g in context.envelope.grants)
++        limits = self._resources.limits
++        token, cause, ended = (None, "issuer_unauthenticated", [])
++        if context.authorized:
++            token, cause, ended = self._delegations.create(
++                issuer=issuer,
++                holder=child,
++                session_id=session_id,
++                tools=tools,
++                effects=effects,
++                max_calls=max_calls,
++                max_external=max_external_calls,
++                ttl_seconds=ttl_seconds,
++                max_depth=max_depth,
++                parent=parent,
++                root_tools=root_tools,
++                root_limits=(limits.session_calls, limits.session_external_calls),
++                is_agent=self._identity._is_registered,
++            )
++        for cap in ended:
++            self._delegation_event(cap, "DELEGATION_REVOKED", "expired")
++        if token is None:
++            self._record_rejection(issuer, child, session_id, cause or "malformed")
++            raise DelegationError(cause or "malformed")
++        status = self._delegations.status(token)
++        if status is None or not self._delegation_event(
++            _CapRef(token.capability_id, child, session_id),
++            "DELEGATION_CREATED",
++            "CREATED",
++            {
++                "issuer": self._agent_column(issuer),
++                "root": self._agent_column(status["root"]),
++                "depth": status["depth"],
++                "max_depth": status["max_depth"],
++                "tools": len(status["tools"]),
++                "effects": status["effects"],
++                "max_calls": status["max_calls"],
++                "max_external_calls": status["max_external_calls"],
++                "parent": None if parent is None else parent.capability_id,
++            },
++        ):
++            # An unrecorded delegation must not exist (fail closed).
++            self._delegations.revoke(token.capability_id)
++            raise DelegationError("audit_unavailable")
++        return token
++
++    def _record_rejection(
++        self, issuer: str, child: str, session_id: str, cause: str
++    ) -> None:
++        ref = _CapRef("dlg_rejected_" + uuid.uuid4().hex, child, session_id)
++        self._delegation_event(
++            ref,
++            "DELEGATION_REJECTED",
++            "REJECTED",
++            {"cause": cause, "issuer": self._agent_column(issuer)},
++        )
++
++    def revoke_delegation(self, token: Any) -> int:
++        """Revoke a capability and every capability delegated from it."""
++        if (
++            type(token) is not DelegationToken
++            or self._delegations.status(token) is None
++        ):
++            return 0
++        ended = self._delegations.revoke(token.capability_id)
++        for cap in ended:
++            self._delegation_event(cap, "DELEGATION_REVOKED", "revoked")
++        return len(ended)
++
++    def revoke_delegations_issued_by(self, agent_id: str, *, block_new: bool) -> int:
++        """Revoke every capability ``agent_id`` issued (and their subtrees)."""
++        if type(agent_id) is not str:
++            raise TypeError("agent_id must be a string")
++        # Only registered agents can issue, so only they are ever blocked
++        # (keeps the block list bounded).
++        block = block_new and self._identity._is_registered(agent_id)
++        ended = self._delegations.revoke_issued_by(agent_id, block=block)
++        for cap in ended:
++            self._delegation_event(cap, "DELEGATION_REVOKED", "issuer_revoked")
++        return len(ended)
++
+     def _release_unattached(self, flow: _Flow) -> None:
+         """Refund a reservation whose call certainly never started."""
+         if flow.reservation is not None and not flow.attached:
+@@ -625,13 +900,21 @@
+ 
+     def redeem(self, ticket_id: str) -> PipelineResult:
+         """Run the exact action of an approved ticket, after full revalidation."""
++        ticket, _ = (
++            self._approvals.get(ticket_id) if type(ticket_id) is str else (None, [])
++        )
+         raw = self._redeemable(ticket_id)
+-        return self.evaluate(raw, _redeem=ticket_id)
++        delegation = None if ticket is None else ticket.delegation
++        return self.evaluate(raw, _redeem=ticket_id, _delegation=delegation)
+ 
+     async def redeem_async(self, ticket_id: str) -> PipelineResult:
+         """Async counterpart of ``redeem`` (internal, for adapters)."""
++        ticket, _ = (
++            self._approvals.get(ticket_id) if type(ticket_id) is str else (None, [])
++        )
+         raw = self._redeemable(ticket_id)
+-        return await self.evaluate_async(raw, _redeem=ticket_id)
++        delegation = None if ticket is None else ticket.delegation
++        return await self.evaluate_async(raw, _redeem=ticket_id, _delegation=delegation)
+ 
+     def _definition(self, spec: ToolSpec) -> str:
+         """A fingerprint of the tool's registered definition."""
+@@ -653,7 +936,11 @@
+         return digest
+ 
+     def _binding(
+-        self, validated: ValidatedRequest, flow_input: FlowInput | None, reason: str
++        self,
++        validated: ValidatedRequest,
++        flow_input: FlowInput | None,
++        reason: str,
++        delegation_ids: tuple[str, ...] | None = None,
+     ) -> str:
+         """The approval binding of this exact call in its current context."""
+         request = validated.request
+@@ -678,6 +965,7 @@
+                     ),
+                 },
+                 "reason": reason,
++                "delegation": None if delegation_ids is None else list(delegation_ids),
+             }
+         )
+ 
+@@ -687,6 +975,7 @@
+         flow_input: FlowInput | None,
+         reason: str,
+         binding: str,
++        chain: tuple[str, ...] = (),
+     ) -> Callable[[str, datetime, datetime], ApprovalRequest]:
+         request = validated.request
+         try:
+@@ -710,6 +999,7 @@
+                 arguments=shown,
+                 created_at=created,
+                 expires_at=expires,
++                delegation_chain=chain,
+             )
+ 
+         return make
+@@ -729,7 +1019,12 @@
+         ticket for exactly this binding was consumed) and the audit detail.
+         """
+         reason = decision.reason
+-        binding = self._binding(validated, flow_input, reason)
++        binding = self._binding(
++            validated,
++            flow_input,
++            reason,
++            None if flow.verified is None else flow.verified.ids,
++        )
+         if flow.redeem is not None:
+             ticket, expired = self._approvals.get(flow.redeem)
+             self._expired(expired)
+@@ -745,12 +1040,19 @@
+             request = validated.request
+             ticket, created, expired = self._approvals.open(
+                 binding=binding,
+-                make=self._approval_request(validated, flow_input, reason, binding),
++                make=self._approval_request(
++                    validated,
++                    flow_input,
++                    reason,
++                    binding,
++                    () if flow.verified is None else flow.verified.leaf.chain,
++                ),
+                 arguments=validated.action.arguments,
+                 tool_call_id=request.tool_call_id,
+                 auth_token=request.auth_token,
+                 origin_request_id=flow.request_id,
+                 key=(request.agent_id, request.session_id),
++                delegation=flow.delegation,
+             )
+             self._expired(expired)
+             if ticket is None:
+@@ -783,6 +1085,7 @@
+                 validated.spec,
+                 action=validated.action,
+                 flow=flow_input,
++                delegation=flow.delegation_input,
+                 approval=ApprovalInput(reason=reason),
+                 resources=ResourceInput(reason=refusal.reason),
+             )
+@@ -804,6 +1107,7 @@
+             validated.spec,
+             action=validated.action,
+             flow=flow_input,
++            delegation=flow.delegation_input,
+             approval=ApprovalInput(reason=reason),
+         )
+         return approved, {"ticket": tid, "state": "consumed"}
+@@ -834,7 +1138,7 @@
+         """The session's labels and this call's effect (M-4)."""
+         assert self._sessions is not None  # noqa: S101 - caller checks
+         request = validated.request
+-        flow.session_key = (request.agent_id, request.session_id)
++        flow.session_key = self._context_key(flow, request)
+         labels, valid = self._sessions.labels(flow.session_key)
+         tool = self._registry.lookup(validated.spec.name)
+         declared = (
+@@ -874,10 +1178,16 @@
+     # --------------------------------------------------------- entries
+ 
+     def evaluate(
+-        self, raw: Mapping[str, Any], *, _redeem: str | None = None
++        self,
++        raw: Mapping[str, Any],
++        *,
++        _redeem: str | None = None,
++        _delegation: DelegationToken | None = None,
+     ) -> PipelineResult:
+         """Evaluate and, if allowed, execute one request (sync tools)."""
+-        prepared = self._prepare(raw, asynchronous=False, redeem=_redeem)
++        prepared = self._prepare(
++            raw, asynchronous=False, redeem=_redeem, delegation=_delegation
++        )
+         if isinstance(prepared, PipelineResult):
+             return prepared
+         try:
+@@ -890,7 +1200,11 @@
+         return self._complete(prepared, outcome)
+ 
+     async def evaluate_async(
+-        self, raw: Mapping[str, Any], *, _redeem: str | None = None
++        self,
++        raw: Mapping[str, Any],
++        *,
++        _redeem: str | None = None,
++        _delegation: DelegationToken | None = None,
+     ) -> PipelineResult:
+         """Internal async counterpart of ``evaluate`` (D-30; not a stable API).
+ 
+@@ -902,7 +1216,9 @@
+         loop = owner[0]
+         handoff = _Handoff(loop)
+         try:
+-            job = self._submit(loop, self._prepare_job, raw, handoff, _redeem)
++            job = self._submit(
++                loop, self._prepare_job, raw, handoff, _redeem, _delegation
++            )
+         except Exception as exc:
+             # K1b. If the executor queued the job before failing, the worker
+             # finds the request ORPHANED and never executes the tool.
+@@ -1009,11 +1325,17 @@
+             return _JobResult(error=exc)
+ 
+     def _prepare_job(
+-        self, raw: Mapping[str, Any], handoff: _Handoff, redeem: str | None = None
++        self,
++        raw: Mapping[str, Any],
++        handoff: _Handoff,
++        redeem: str | None = None,
++        delegation: DelegationToken | None = None,
+     ) -> _JobResult:
+         """REQUEST_RECEIVED … EXECUTION_STARTED; a sync-only tool also runs."""
+         try:
+-            prepared = self._prepare(raw, asynchronous=True, redeem=redeem)
++            prepared = self._prepare(
++                raw, asynchronous=True, redeem=redeem, delegation=delegation
++            )
+         except BaseException as exc:
+             handoff.no_claim()  # ``_prepare`` closed any claim itself
+             self._warn_if_detached(handoff, exc)
+@@ -1200,11 +1522,17 @@
+     # ------------------------------------------------ pre-execution
+ 
+     def _prepare(
+-        self, raw: Mapping[str, Any], *, asynchronous: bool, redeem: str | None = None
++        self,
++        raw: Mapping[str, Any],
++        *,
++        asynchronous: bool,
++        redeem: str | None = None,
++        delegation: DelegationToken | None = None,
+     ) -> _Prepared | PipelineResult:
+         """REQUEST_RECEIVED … EXECUTION_STARTED; sync, blocking."""
+         flow = _Flow(request_id=self._new_request_id(), received_at=self._clock())
+         flow.redeem = redeem
++        flow.delegation = delegation
+         stage = "request"
+         try:
+             flow.columns = self._raw_columns(raw)
+@@ -1235,9 +1563,11 @@
+ 
+             stage = "identity"
+             context = self._identity.authenticate(request)
+-            if not self._write(
+-                flow, IDENTITY_RESOLVED, detail={"authorized": context.authorized}
+-            ):
++            identity_detail: dict[str, Any] = {"authorized": context.authorized}
++            if flow.delegation is not None:
++                context = self._delegated_context(flow, request, context)
++                identity_detail = {"authorized": context.authorized, "delegated": True}
++            if not self._write(flow, IDENTITY_RESOLVED, detail=identity_detail):
+                 return self._audit_failed(flow)
+ 
+             stage = "detector"
+@@ -1259,6 +1589,7 @@
+             flow_input = (
+                 None if self._sessions is None else self._flow_input(flow, validated)
+             )
++            flow.delegation_input = self._delegation_input(flow, validated, flow_input)
+             decision = self._policy.evaluate(
+                 request,
+                 context,
+@@ -1266,6 +1597,7 @@
+                 validated.spec,
+                 action=validated.action,
+                 flow=flow_input,
++                delegation=flow.delegation_input,
+             )
+             approval_detail = None
+             if decision.decision is Decision.REQUIRE_APPROVAL and (
+@@ -1287,6 +1619,7 @@
+                         validated.spec,
+                         action=validated.action,
+                         flow=flow_input,
++                        delegation=flow.delegation_input,
+                         resources=ResourceInput(reason=refusal.reason),
+                     )
+                 stage = "policy"
+@@ -1309,6 +1642,14 @@
+                 decision_detail["approval"] = approval_detail
+             if flow.resource_detail is not None:
+                 decision_detail["resources"] = flow.resource_detail
++            if flow.delegation is not None:
++                leaf = None if flow.verified is None else flow.verified.leaf
++                decision_detail["delegation"] = {
++                    "state": flow.delegation_state,
++                    "capability": None if leaf is None else leaf.capability_id,
++                    "root": None if leaf is None else self._agent_column(leaf.root),
++                    "depth": None if leaf is None else leaf.depth,
++                }
+             if not self._write(
+                 flow,
+                 DECISION,
+@@ -1351,6 +1692,10 @@
+                     may_have_run=may_have_run
+                 )
+                 flow.attached = True
++            if run.state != "refused" and flow.verified is not None:
++                # Checked again immediately before the tool is entered (M-7).
++                ids = flow.verified.ids
++                run.precheck = lambda: self._delegations.still_valid(ids)
+             if run.state == "refused":
+                 flow.decision = None
+                 code = None if run.outcome is None else run.outcome.error_code
+@@ -1846,6 +2191,12 @@
+                 per_session=config.max_pending_approvals_per_session,
+                 per_agent=config.max_pending_approvals_per_agent,
+             ),
++            delegations=DelegationStore(
++                max_depth=config.max_delegation_depth,
++                capacity=config.max_delegations,
++                per_session=config.max_delegations_per_session,
++                max_ttl_seconds=config.max_delegation_ttl_seconds,
++            ),
+             resources=ResourceGovernor(
+                 Limits(
+                     session_calls=config.max_calls_per_session,
